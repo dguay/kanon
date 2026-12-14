@@ -6,34 +6,24 @@ import { buildAgentPlan, completeAgentTask } from "../core/agent-bridge.js";
 import {
   detectAgentRunners,
   isAgentRunnerId,
-  isExecutableAgentRunner,
-  pickDefaultAgentRunner,
-  runAutomatedAgentTasks,
   type AgentRunOutput,
   type AgentSpawnSpec,
 } from "../core/agent-runner.js";
-import { applyPlan } from "../core/applier.js";
 import { inspectRepo } from "../core/inspector.js";
 import { loadManifest } from "../core/manifest.js";
-import { computePlan } from "../core/planner.js";
-import { resolveTemplatesDir } from "../core/templates.js";
 import {
   COMPONENT_IDS,
   KANON_VERSION,
   type AgentRunnerId,
   type ComponentId,
-  type SkillsConfig,
 } from "../core/types.js";
-import { COMPONENT_REGISTRY, getComponentsForFacts } from "../registry/index.js";
-import { getStackAdapter } from "../stacks/index.js";
+import { COMPONENT_REGISTRY } from "../registry/index.js";
 import {
-  formatAutomatedSummary,
   formatDoctorReport,
-  formatPlan,
   formatStatus,
   type DoctorCheckResult,
 } from "./render.js";
-import { runWizard } from "./wizard.js";
+import { runWizard, type WizardPrompts } from "./wizard.js";
 
 function isComponentId(value: string): value is ComponentId {
   return COMPONENT_IDS.some((id) => id === value);
@@ -41,7 +31,6 @@ function isComponentId(value: string): value is ComponentId {
 
 interface ParsedArgs {
   readonly command: string;
-  readonly positionals: readonly string[];
   readonly flags: ReadonlyMap<string, string | boolean | readonly string[]>;
 }
 
@@ -51,12 +40,10 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
   const multiFlags = new Set(["covered"]);
   const valueFlags = new Set([
     "cwd",
-    "only",
     "complete",
     "note",
     "covered",
     "agent",
-    "run-agent",
     "model",
     "max-retries",
   ]);
@@ -71,10 +58,6 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     }
     if (token === "-v") {
       flags.set("version", true);
-      continue;
-    }
-    if (token === "-y") {
-      flags.set("yes", true);
       continue;
     }
 
@@ -118,10 +101,8 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     positionals.push(token);
   }
 
-  const command = positionals[0] ?? "wizard";
   return {
-    command,
-    positionals: positionals.slice(1),
+    command: positionals[0] ?? "run",
     flags,
   };
 }
@@ -143,68 +124,6 @@ function getStringArrayFlag(flags: ParsedArgs["flags"], name: string): readonly 
   return typeof val === "string" ? [val] : [];
 }
 
-function printHelp(): void {
-  console.log(`kanon v${KANON_VERSION}
-Fully automated, idempotent CLI wizard for Poteto Pyramid verification loops.
-
-Usage:
-  kanon [wizard] [options]                Full wizard: deterministic layers + automated agent tasks + gate
-  kanon bootstrap [options]               Run automated local agent CLI for pending (or --include-stale) tasks
-  kanon plan [--json] [--only a,b]        Dry-run reconciliation (exit 0 clean, 2 pending, 3 conflicts)
-  kanon upgrade [--dry-run] [--yes]       Upgrade installed managed/merged presets (and --include-stale agents)
-  kanon add <id...> [--yes]               Add one or more components and run queued Hybrid tasks
-  kanon status [--json]                   Pyramid scorecard, pending tasks, and syncCommit drift
-  kanon doctor [--json]                   Verify local toolchain, agent CLIs, and gate availability
-  kanon agent-plan [--json]               Inspect pending/stale Hybrid tasks or stamp --complete <id>
-
-Common options:
-  --cwd <dir>          Target repository directory (default: current directory)
-  --yes, -y            Fully unattended mode (auto-selects detected agent CLI unless --no-agent)
-  --agent <runner>     Agent CLI runner: claude, codex, opencode, copilot, or manual
-  --model <slug>       Optional model passed to the selected agent CLI
-  --no-agent           Skip automated Hybrid agent execution (queue in .kanon.json only)
-  --include-stale      Also run maintenance skills for stale Hybrid artifacts
-  --max-retries <n>    Bounded retries on post-task deterministic validation failure (default: 1)
-  --skip-install       Skip package manager install commands
-  --skip-check         Skip running ./check.sh at the end of the wizard
-  --dry-run            Show planned operations without writing files
-  --force              Overwrite conflicted managed files in non-interactive mode
-  --reconfigure        Re-prompt skill mode, mirrors, agent runner, and component options
-  --help, -h           Show this help text
-  --version, -v        Show kanon version
-
-Components (Poteto Pyramid order):
-  L1: strict-types, domain-model, codemods
-  L2: lint-rules, import-boundaries, dead-code, check-gate
-  L3: test-harness, runtime-verification, debug-skill, ui-fuzzing-bombadil, formal-verification
-  L4: agents-md-minimal, maintenance-skills
-  L5: pr-proof-contract`);
-}
-
-function defaultSkillsConfig(): SkillsConfig {
-  return {
-    mode: "team-vendored",
-    canonicalDir: ".agents/skills",
-    mirrors: [],
-    mirrorStrategy: "symlink",
-  };
-}
-
-function parseComponentList(raw: readonly string[]): readonly ComponentId[] {
-  const ids: ComponentId[] = [];
-  for (const item of raw) {
-    for (const part of item.split(",")) {
-      const trimmed = part.trim();
-      if (trimmed.length === 0) continue;
-      if (!isComponentId(trimmed)) {
-        throw new Error(`Unknown component "${trimmed}". Valid IDs: ${COMPONENT_IDS.join(", ")}`);
-      }
-      ids.push(trimmed);
-    }
-  }
-  return ids;
-}
-
 function parseAgentFlag(raw: string | undefined): AgentRunnerId | undefined {
   if (raw === undefined) return undefined;
   if (!isAgentRunnerId(raw)) {
@@ -215,15 +134,34 @@ function parseAgentFlag(raw: string | undefined): AgentRunnerId | undefined {
   return raw;
 }
 
-function resolveEffectiveRunner(
-  override: AgentRunnerId | undefined,
-  manifestRunner: AgentRunnerId | undefined,
-  noAgent: boolean,
-): AgentRunnerId {
-  if (noAgent) return "manual";
-  if (override !== undefined) return override;
-  if (manifestRunner !== undefined) return manifestRunner;
-  return pickDefaultAgentRunner(detectAgentRunners());
+function printHelp(): void {
+  console.log(`kanon v${KANON_VERSION}
+Adaptive, idempotent CLI wizard for Poteto Pyramid verification loops.
+
+Usage:
+  kanon [options]                  Adaptive wizard (sets up a new repo or updates an existing .kanon.json)
+  kanon status [--json]            Show installed layers, pending skills, and git drift
+  kanon doctor [--json]            Check local Node, package manager, agent CLIs, and ./check.sh
+  kanon agent-plan [--json]        Bridge command for /kanon-bootstrap (or --complete <id>)
+
+Options:
+  --cwd <dir>          Target repository directory (default: current directory)
+  --dry-run            Walk through the wizard and show the plan without writing files or running agents
+  --agent <runner>     Override agent CLI runner (claude, codex, opencode, copilot, manual)
+  --model <slug>       Optional model passed to the selected agent CLI
+  --no-agent           Skip running an agent CLI (queue repo-specific tasks only)
+  --max-retries <n>    Bounded retries if generated skills fail validation (default: 1)
+  --skip-install       Skip package manager install commands
+  --skip-check         Skip running ./check.sh at the end of the wizard
+  --help, -h           Show this help text
+  --version, -v        Show kanon version
+
+Components (Poteto Pyramid order):
+  L1: strict-types, domain-model, codemods
+  L2: lint-rules, import-boundaries, dead-code, check-gate
+  L3: test-harness, runtime-verification, debug-skill, ui-fuzzing-bombadil, formal-verification
+  L4: agents-md-minimal, maintenance-skills
+  L5: pr-proof-contract`);
 }
 
 function runDoctor(cwd: string, jsonOutput: boolean): number {
@@ -274,7 +212,7 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
       detectedAgents.length > 0
         ? detectedAgents.map((a) => `${a.id} (${a.version ?? "installed"})`).join(", ") +
           (manifest?.agent !== undefined ? ` | configured: ${manifest.agent.runner}` : "")
-        : "None found on PATH (install claude, codex, or opencode for automated Hybrid setup)",
+        : "None found on PATH (install claude, codex, or opencode for automated skill generation)",
   });
 
   if (manifest?.components["check-gate"] !== undefined) {
@@ -282,7 +220,7 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
     checks.push({
       name: "Canonical gate (./check.sh)",
       status: hasCheck ? "green" : "red",
-      detail: hasCheck ? "present" : "missing (run `kanon upgrade`)",
+      detail: hasCheck ? "present" : "missing (run `kanon`)",
     });
   }
 
@@ -290,21 +228,21 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
     const agentPlan = buildAgentPlan(facts.rootDir, manifest);
     if (agentPlan.pending.length > 0) {
       checks.push({
-        name: "Hybrid bootstrap queue",
+        name: "Repo-specific skills",
         status: "yellow",
-        detail: `${agentPlan.pending.length} pending task(s): ${agentPlan.pending.map((t) => t.componentId).join(", ")} (run \`kanon bootstrap\`)`,
+        detail: `${agentPlan.pending.length} pending: ${agentPlan.pending.map((t) => t.componentId).join(", ")} (run \`kanon\`)`,
       });
     } else if (agentPlan.stale.length > 0) {
       checks.push({
-        name: "Hybrid artifact sync",
+        name: "Repo-specific skills",
         status: "yellow",
-        detail: `${agentPlan.stale.length} stale artifact(s): ${agentPlan.stale.map((t) => `${t.componentId} (+${t.commitsBehind ?? 0})`).join(", ")} (run \`kanon bootstrap --include-stale\`)`,
+        detail: `${agentPlan.stale.length} outdated: ${agentPlan.stale.map((t) => `${t.componentId} (+${t.commitsBehind ?? 0})`).join(", ")} (run \`kanon\`)`,
       });
     } else {
       checks.push({
-        name: "Hybrid artifact sync",
+        name: "Repo-specific skills",
         status: "green",
-        detail: "All Hybrid components completed and in sync",
+        detail: "All repo-specific skills completed and in sync",
       });
     }
   }
@@ -320,6 +258,7 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
 
 export interface CliRuntimeOverrides {
   readonly spawnAgent?: (spec: AgentSpawnSpec) => Promise<AgentRunOutput>;
+  readonly prompts?: WizardPrompts;
 }
 
 export async function runCli(
@@ -340,260 +279,29 @@ export async function runCli(
   const cwd = resolve(getStringFlag(parsed.flags, "cwd") ?? process.cwd());
   const jsonOutput = getBoolFlag(parsed.flags, "json");
   const dryRun = getBoolFlag(parsed.flags, "dry-run");
-  const yes = getBoolFlag(parsed.flags, "yes");
-  const forceConflicts = getBoolFlag(parsed.flags, "force");
   const skipInstall = getBoolFlag(parsed.flags, "skip-install");
   const skipCheck = getBoolFlag(parsed.flags, "skip-check");
   const noAgent = getBoolFlag(parsed.flags, "no-agent");
-  const includeStale = getBoolFlag(parsed.flags, "include-stale");
-  const reconfigure = getBoolFlag(parsed.flags, "reconfigure");
-  const agentOverride = parseAgentFlag(
-    getStringFlag(parsed.flags, "agent") ?? getStringFlag(parsed.flags, "run-agent"),
-  );
+  const agentOverride = parseAgentFlag(getStringFlag(parsed.flags, "agent"));
   const modelOverride = getStringFlag(parsed.flags, "model");
   const maxRetriesRaw = getStringFlag(parsed.flags, "max-retries");
   const maxRetries =
     maxRetriesRaw !== undefined ? Math.max(0, Number.parseInt(maxRetriesRaw, 10) || 0) : 1;
-  const templatesDir = resolveTemplatesDir();
 
   switch (parsed.command) {
-    case "wizard":
-    case "init": {
+    case "run": {
       return runWizard({
         cwd,
-        reconfigure,
+        dryRun,
         skipInstall,
         skipCheck,
         noAgent,
-        includeStale,
-        yes,
-        forceConflicts,
+        maxRetries,
         ...(agentOverride !== undefined ? { agentOverride } : {}),
         ...(modelOverride !== undefined ? { modelOverride } : {}),
         ...(overrides.spawnAgent !== undefined ? { spawnAgent: overrides.spawnAgent } : {}),
+        ...(overrides.prompts !== undefined ? { prompts: overrides.prompts } : {}),
       });
-    }
-
-    case "bootstrap": {
-      const facts = inspectRepo(cwd);
-      const manifest = loadManifest(facts.rootDir);
-      if (manifest === undefined) {
-        console.error("No .kanon.json found. Run `kanon` first.");
-        return 1;
-      }
-
-      const runner = resolveEffectiveRunner(agentOverride, manifest.agent?.runner, noAgent);
-      if (!isExecutableAgentRunner(runner)) {
-        console.error(
-          "No automated agent CLI runner selected or detected. Install claude, codex, or opencode, or pass --agent <runner>.",
-        );
-        return 1;
-      }
-
-      const onlyFlag = getStringFlag(parsed.flags, "only");
-      const onlyIds = onlyFlag !== undefined ? parseComponentList([onlyFlag]) : undefined;
-      const model = modelOverride ?? manifest.agent?.model;
-
-      const summary = await runAutomatedAgentTasks({
-        rootDir: facts.rootDir,
-        facts,
-        runner,
-        ...(model !== undefined ? { model } : {}),
-        includeStale,
-        ...(onlyIds !== undefined ? { only: onlyIds } : {}),
-        maxRetries,
-        ...(overrides.spawnAgent !== undefined ? { spawnAgent: overrides.spawnAgent } : {}),
-        onTaskStart: (task, attempt, maxAttempts) => {
-          const retryTag = attempt > 1 ? ` (retry ${attempt}/${maxAttempts})` : "";
-          console.log(
-            pc.cyan(`[kanon:agent] ${task.componentId} via ${runner} (/${task.skill})${retryTag}`),
-          );
-        },
-      });
-
-      if (jsonOutput) {
-        console.log(JSON.stringify(summary, null, 2));
-      } else {
-        console.log(formatAutomatedSummary(summary));
-      }
-      return summary.allSucceeded ? 0 : 1;
-    }
-
-    case "plan": {
-      const facts = inspectRepo(cwd);
-      const manifest = loadManifest(facts.rootDir);
-      const onlyFlag = getStringFlag(parsed.flags, "only");
-      const selected =
-        onlyFlag !== undefined
-          ? parseComponentList([onlyFlag])
-          : manifest !== undefined
-            ? COMPONENT_IDS.filter((id) => manifest.components[id] !== undefined)
-            : getComponentsForFacts(facts)
-                .filter((d) => d.defaultSelected === true)
-                .map((d) => d.id);
-
-      const plan = computePlan({
-        facts,
-        manifest,
-        selectedComponents: selected,
-        optionsByComponent: new Map(),
-        skills: manifest?.skills ?? defaultSkillsConfig(),
-        registry: COMPONENT_REGISTRY,
-        templatesDir,
-      });
-
-      if (jsonOutput) {
-        console.log(JSON.stringify({ counts: plan.counts, operations: plan.operations }, null, 2));
-      } else {
-        console.log(formatPlan(plan));
-      }
-
-      if (plan.counts.conflict > 0) return 3;
-      if (plan.counts.create + plan.counts.upgrade + plan.counts.patch > 0) return 2;
-      return 0;
-    }
-
-    case "upgrade": {
-      const facts = inspectRepo(cwd);
-      const manifest = loadManifest(facts.rootDir);
-      if (manifest === undefined) {
-        console.error("No .kanon.json found. Run `kanon` first to initialize this repository.");
-        return 1;
-      }
-      const onlyFlag = getStringFlag(parsed.flags, "only");
-      const installed = COMPONENT_IDS.filter((id) => manifest.components[id] !== undefined);
-      const selected = onlyFlag !== undefined ? parseComponentList([onlyFlag]) : installed;
-
-      const plan = computePlan({
-        facts,
-        manifest,
-        selectedComponents: selected,
-        optionsByComponent: new Map(),
-        skills: manifest.skills,
-        registry: COMPONENT_REGISTRY,
-        templatesDir,
-      });
-
-      console.log(formatPlan(plan));
-      if (dryRun) {
-        return plan.counts.conflict > 0 ? 3 : 0;
-      }
-
-      const primaryStack = facts.stacks[0] ?? "typescript";
-      const stackAdapter = getStackAdapter(primaryStack);
-      const result = await applyPlan(plan, {
-        skipInstall,
-        forceConflicts,
-        ...(stackAdapter !== undefined ? { stackAdapter } : {}),
-      });
-
-      if (result.writtenFiles.length > 0) {
-        console.log(pc.green(`Applied ${result.writtenFiles.length} file update(s).`));
-      }
-      if (result.hadUnresolvedConflicts) {
-        console.error(
-          pc.yellow(
-            `Skipped ${result.skippedConflicts.length} conflicted file(s): ${result.skippedConflicts.join(", ")}. Re-run interactively or pass --force.`,
-          ),
-        );
-        return 3;
-      }
-
-      const runner = resolveEffectiveRunner(agentOverride, manifest.agent?.runner, noAgent);
-      if (
-        isExecutableAgentRunner(runner) &&
-        (plan.counts.queueAgent > 0 || (includeStale && plan.counts.staleAgent > 0))
-      ) {
-        const model = modelOverride ?? manifest.agent?.model;
-        const summary = await runAutomatedAgentTasks({
-          rootDir: facts.rootDir,
-          facts: inspectRepo(facts.rootDir),
-          runner,
-          ...(model !== undefined ? { model } : {}),
-          includeStale,
-          maxRetries,
-          ...(overrides.spawnAgent !== undefined ? { spawnAgent: overrides.spawnAgent } : {}),
-        });
-        console.log(formatAutomatedSummary(summary));
-        if (!summary.allSucceeded) return 1;
-      }
-
-      return 0;
-    }
-
-    case "add": {
-      if (parsed.positionals.length === 0) {
-        console.error("Usage: kanon add <component-id...>");
-        return 1;
-      }
-      const toAdd = parseComponentList(parsed.positionals);
-      const facts = inspectRepo(cwd);
-      const manifest = loadManifest(facts.rootDir);
-      const existing =
-        manifest !== undefined
-          ? COMPONENT_IDS.filter((id) => manifest.components[id] !== undefined)
-          : [];
-      const selected = [...new Set<ComponentId>([...existing, ...toAdd])];
-
-      const runner = resolveEffectiveRunner(agentOverride, manifest?.agent?.runner, noAgent);
-      const nextAgentConfig =
-        agentOverride !== undefined
-          ? {
-              runner: agentOverride,
-              ...(modelOverride !== undefined ? { model: modelOverride } : {}),
-            }
-          : manifest?.agent;
-
-      const plan = computePlan({
-        facts,
-        manifest,
-        selectedComponents: selected,
-        optionsByComponent: new Map(),
-        skills: manifest?.skills ?? defaultSkillsConfig(),
-        ...(nextAgentConfig !== undefined ? { agent: nextAgentConfig } : {}),
-        registry: COMPONENT_REGISTRY,
-        templatesDir,
-      });
-
-      console.log(formatPlan(plan));
-      if (dryRun) {
-        return plan.counts.conflict > 0 ? 3 : 0;
-      }
-
-      const primaryStack = facts.stacks[0] ?? "typescript";
-      const stackAdapter = getStackAdapter(primaryStack);
-      const result = await applyPlan(plan, {
-        skipInstall,
-        forceConflicts,
-        ...(stackAdapter !== undefined ? { stackAdapter } : {}),
-      });
-
-      console.log(
-        pc.green(`Added ${toAdd.join(", ")} (${result.writtenFiles.length} file(s) updated).`),
-      );
-
-      if (isExecutableAgentRunner(runner) && plan.counts.queueAgent > 0) {
-        const model = modelOverride ?? manifest?.agent?.model;
-        const summary = await runAutomatedAgentTasks({
-          rootDir: facts.rootDir,
-          facts: inspectRepo(facts.rootDir),
-          runner,
-          ...(model !== undefined ? { model } : {}),
-          only: toAdd,
-          maxRetries,
-          ...(overrides.spawnAgent !== undefined ? { spawnAgent: overrides.spawnAgent } : {}),
-        });
-        console.log(formatAutomatedSummary(summary));
-        if (!summary.allSucceeded) return 1;
-      } else if (plan.counts.queueAgent > 0) {
-        console.log(
-          pc.magenta(
-            `Next step: run \`kanon bootstrap\` (or /kanon-bootstrap) to finish ${plan.counts.queueAgent} queued Hybrid task(s).`,
-          ),
-        );
-      }
-
-      return result.hadUnresolvedConflicts ? 3 : 0;
     }
 
     case "status": {
@@ -603,7 +311,7 @@ export async function runCli(
         if (jsonOutput) {
           console.log(JSON.stringify({ initialized: false, rootDir: facts.rootDir }, null, 2));
         } else {
-          console.log("Not initialized with kanon yet. Run `kanon` to start the wizard.");
+          console.log("Not initialized with kanon yet. Run `kanon` to set up this repo.");
         }
         return 0;
       }
@@ -658,7 +366,7 @@ export async function runCli(
         console.log(JSON.stringify(payload, null, 2));
       } else {
         if (payload.pending.length === 0 && payload.stale.length === 0) {
-          console.log(pc.green("All Hybrid agent tasks are completed and in sync."));
+          console.log(pc.green("All repo-specific skills are completed and in sync."));
         } else {
           for (const item of payload.pending) {
             console.log(`${pc.magenta("PENDING")} ${item.componentId} -> ${item.skillPath}`);

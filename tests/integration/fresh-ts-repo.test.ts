@@ -11,6 +11,7 @@ import { computePlan } from "../../src/core/planner.js";
 import { resolveTemplatesDir } from "../../src/core/templates.js";
 import { COMPONENT_IDS } from "../../src/core/types.js";
 import { COMPONENT_REGISTRY } from "../../src/registry/index.js";
+import { createScriptedPrompts } from "../helpers/scripted-prompts.js";
 
 const tempDirs: string[] = [];
 
@@ -49,8 +50,17 @@ afterEach(() => {
 });
 
 describe("fresh TypeScript/React repository end-to-end", () => {
-  it("installs all 15 components, mirrors skills via symlinks, and is 100% idempotent on re-run", async () => {
+  it("supports --dry-run with zero writes, installs all 15 components, mirrors skills via symlinks, and is 100% idempotent", async () => {
     const repo = createTempTsRepo();
+
+    // Dry run walks the wizard without writing any files
+    const dryCode = await runCli(["--cwd", repo, "--dry-run", "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts(),
+    });
+    expect(dryCode).toBe(0);
+    expect(existsSync(join(repo, ".kanon.json"))).toBe(false);
+    expect(existsSync(join(repo, "eslint.config.mjs"))).toBe(false);
+
     const facts = inspectRepo(repo);
     expect(facts.frameworks).toContain("react");
     expect(facts.packageManager).toBe("pnpm");
@@ -77,7 +87,6 @@ describe("fresh TypeScript/React repository end-to-end", () => {
     expect(apply1.manifestChanged).toBe(true);
     expect(apply1.hadUnresolvedConflicts).toBe(false);
 
-    // Check key Pyramid artifacts exist across all 5 layers
     expect(existsSync(join(repo, ".kanon/tsconfig.base.json"))).toBe(true);
     expect(existsSync(join(repo, "GLOSSARY.md"))).toBe(true);
     expect(existsSync(join(repo, ".kanon/eslint.base.mjs"))).toBe(true);
@@ -95,18 +104,13 @@ describe("fresh TypeScript/React repository end-to-end", () => {
     expect(existsSync(join(repo, "AGENTS.md"))).toBe(true);
     expect(existsSync(join(repo, ".github/pull_request_template.md"))).toBe(true);
 
-    // Verify React useEffect ban is enabled in wrapper
     const eslintWrapper = readFileSync(join(repo, "eslint.config.mjs"), "utf8");
     expect(eslintWrapper).toContain("react: true");
 
-    // Verify symlink mirror created cleanly
     const mirroredCorrect = join(repo, ".github/skills/correct");
     expect(lstatSync(mirroredCorrect).isSymbolicLink()).toBe(true);
 
-    // Second run must perform ZERO mutations (idempotency invariant)
-    const planExit = await runCli(["plan", "--cwd", repo]);
-    expect(planExit).toBe(0);
-
+    // Second run must perform ZERO mutations
     const manifestAfter1 = loadManifest(repo);
     expect(manifestAfter1).toBeDefined();
 

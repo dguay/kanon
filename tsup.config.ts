@@ -1,5 +1,5 @@
 import { defineConfig } from "tsup";
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 export default defineConfig({
@@ -22,6 +22,10 @@ export default defineConfig({
     if (existsSync(srcTemplates)) {
       mkdirSync(distTemplates, { recursive: true });
       cpSync(srcTemplates, distTemplates, { recursive: true });
+    }
+    const distCli = resolve("dist/cli.js");
+    if (existsSync(distCli)) {
+      chmodSync(distCli, 0o755);
     }
   },
 });

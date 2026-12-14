@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../src/cli/index.js";
 import { buildAgentPlan, completeAgentTask } from "../../src/core/agent-bridge.js";
 import { loadManifest } from "../../src/core/manifest.js";
+import { createScriptedPrompts } from "../helpers/scripted-prompts.js";
 
 const tempDirs: string[] = [];
 
@@ -36,18 +37,14 @@ describe("CLI-to-Agent bridge and syncCommit drift tracking", () => {
   it("queues Hybrid tasks in pyramid order, stamps syncCommit on completion, and detects drift only on covered paths", async () => {
     const repo = createGitRepo();
     expect(
-      await runCli([
-        "add",
-        "domain-model",
-        "runtime-verification",
-        "debug-skill",
-        "maintenance-skills",
-        "--cwd",
-        repo,
-        "--yes",
-        "--skip-install",
-        "--no-agent",
-      ]),
+      await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+        prompts: createScriptedPrompts({
+          multiselect: (msg, initial) =>
+            msg.startsWith("Pick components")
+              ? ["domain-model", "runtime-verification", "debug-skill", "maintenance-skills"]
+              : (initial ?? []),
+        }),
+      }),
     ).toBe(0);
 
     const planBefore = buildAgentPlan(repo, loadManifest(repo)!);
@@ -57,7 +54,6 @@ describe("CLI-to-Agent bridge and syncCommit drift tracking", () => {
       "debug-skill",
     ]);
 
-    // Complete runtime-verification covering src/routes/** and debug-skill covering src/logs/**
     const rtDone = completeAgentTask({
       rootDir: repo,
       componentId: "runtime-verification",
@@ -72,23 +68,19 @@ describe("CLI-to-Agent bridge and syncCommit drift tracking", () => {
     });
     expect(dbgDone.syncCommit).toBeDefined();
 
-    // Immediately after completion, zero stale tasks
     const planClean = buildAgentPlan(repo, loadManifest(repo)!);
     expect(planClean.pending.map((t) => t.componentId)).toEqual(["domain-model"]);
     expect(planClean.stale).toEqual([]);
 
-    // Commit a change touching ONLY src/routes/home.ts
     writeFileSync(join(repo, "src/routes/home.ts"), "export const route = '/dashboard';\n");
     execFileSync("git", ["add", "src/routes/home.ts"], { cwd: repo, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "update home route"], { cwd: repo, stdio: "ignore" });
 
-    // Only runtime-verification becomes stale; debug-skill stays in sync
     const planAfterCommit = buildAgentPlan(repo, loadManifest(repo)!);
     expect(planAfterCommit.stale.map((t) => t.componentId)).toEqual(["runtime-verification"]);
     expect(planAfterCommit.stale[0]?.commitsBehind).toBe(1);
     expect(planAfterCommit.stale[0]?.skill).toBe("maintain-verification-skill");
 
-    // Re-completing via CLI stamps the new HEAD SHA and clears staleness
     const cliCode = await runCli([
       "agent-plan",
       "--cwd",

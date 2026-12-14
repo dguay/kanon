@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
+import { buildAgentPlan } from "../core/agent-bridge.js";
 import {
   detectAgentRunners,
   isExecutableAgentRunner,
@@ -31,18 +32,37 @@ import { COMPONENT_REGISTRY, getComponentsForFacts } from "../registry/index.js"
 import { getStackAdapter } from "../stacks/index.js";
 import { formatAutomatedSummary, formatPlan } from "./render.js";
 
-interface WizardOptions {
-  readonly cwd: string;
-  readonly reconfigure: boolean;
-  readonly skipInstall: boolean;
-  readonly skipCheck: boolean;
-  readonly noAgent: boolean;
-  readonly includeStale: boolean;
-  readonly yes: boolean;
-  readonly forceConflicts: boolean;
-  readonly agentOverride?: AgentRunnerId;
-  readonly modelOverride?: string;
-  readonly spawnAgent?: (spec: AgentSpawnSpec) => Promise<AgentRunOutput>;
+export interface SelectOption<T> {
+  readonly value: T;
+  readonly label: string;
+  readonly hint?: string;
+}
+
+export interface WizardPrompts {
+  intro(message: string): void;
+  outro(message: string): void;
+  note(message: string, title?: string): void;
+  cancel(message: string): void;
+  logStep(message: string): void;
+  logSuccess(message: string): void;
+  logError(message: string): void;
+  select<T extends string>(opts: {
+    readonly message: string;
+    readonly initialValue?: T;
+    readonly options: readonly SelectOption<T>[];
+  }): Promise<T>;
+  multiselect<T extends string>(opts: {
+    readonly message: string;
+    readonly initialValues?: readonly T[];
+    readonly required?: boolean;
+    readonly options: readonly SelectOption<T>[];
+  }): Promise<readonly T[]>;
+  text(opts: {
+    readonly message: string;
+    readonly initialValue?: string;
+    readonly validate?: (value: string) => string | undefined;
+  }): Promise<string>;
+  confirm(opts: { readonly message: string; readonly initialValue?: boolean }): Promise<boolean>;
 }
 
 function abortIfCancelled<T>(value: T | symbol): T {
@@ -53,84 +73,263 @@ function abortIfCancelled<T>(value: T | symbol): T {
   return value;
 }
 
+function createClackPrompts(): WizardPrompts {
+  return {
+    intro: (msg) => {
+      p.intro(msg);
+    },
+    outro: (msg) => {
+      p.outro(msg);
+    },
+    note: (msg, title) => {
+      p.note(msg, title);
+    },
+    cancel: (msg) => {
+      p.cancel(msg);
+    },
+    logStep: (msg) => {
+      p.log.step(msg);
+    },
+    logSuccess: (msg) => {
+      p.log.success(msg);
+    },
+    logError: (msg) => {
+      p.log.error(msg);
+    },
+    select: async <T extends string>(opts: {
+      readonly message: string;
+      readonly initialValue?: T;
+      readonly options: readonly SelectOption<T>[];
+    }) => {
+      const result = abortIfCancelled(
+        await p.select<string>({
+          message: opts.message,
+          ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
+          options: opts.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
+          })),
+        }),
+      );
+      const matched = opts.options.find((opt) => opt.value === result);
+      if (matched === undefined) {
+        throw new Error(`Unexpected selection "${result}" for prompt: ${opts.message}`);
+      }
+      return matched.value;
+    },
+    multiselect: async <T extends string>(opts: {
+      readonly message: string;
+      readonly initialValues?: readonly T[];
+      readonly required?: boolean;
+      readonly options: readonly SelectOption<T>[];
+    }) => {
+      const result = abortIfCancelled(
+        await p.multiselect<string>({
+          message: opts.message,
+          ...(opts.initialValues !== undefined ? { initialValues: [...opts.initialValues] } : {}),
+          ...(opts.required !== undefined ? { required: opts.required } : {}),
+          options: opts.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
+          })),
+        }),
+      );
+      const selectedSet = new Set(result);
+      return opts.options.filter((opt) => selectedSet.has(opt.value)).map((opt) => opt.value);
+    },
+    text: async (opts) => {
+      const result = await p.text({
+        message: opts.message,
+        ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
+        ...(opts.validate !== undefined ? { validate: opts.validate } : {}),
+      });
+      return abortIfCancelled(result);
+    },
+    confirm: async (opts) => {
+      const result = await p.confirm({
+        message: opts.message,
+        ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
+      });
+      return abortIfCancelled(result);
+    },
+  };
+}
+
+type ReturningAction = "update" | "components" | "settings" | "exit";
+
+interface WizardOptions {
+  readonly cwd: string;
+  readonly dryRun: boolean;
+  readonly skipInstall: boolean;
+  readonly skipCheck: boolean;
+  readonly noAgent: boolean;
+  readonly maxRetries: number;
+  readonly agentOverride?: AgentRunnerId;
+  readonly modelOverride?: string;
+  readonly spawnAgent?: (spec: AgentSpawnSpec) => Promise<AgentRunOutput>;
+  readonly prompts?: WizardPrompts;
+}
+
 export async function runWizard(opts: WizardOptions): Promise<number> {
+  const ui = opts.prompts ?? createClackPrompts();
   const facts = inspectRepo(opts.cwd);
   const manifest = loadManifest(facts.rootDir);
   const templatesDir = resolveTemplatesDir();
   const available = getComponentsForFacts(facts);
   const detectedRunners = detectAgentRunners();
 
-  p.intro(
-    manifest === undefined
-      ? `kanon: initialize ${facts.packageName} (${facts.stacks.join(", ")}, ${facts.packageManager})`
-      : `kanon: reconcile ${facts.packageName} (manifest v${manifest.kanonVersion})`,
+  const isExisting = manifest !== undefined;
+  const dryRunTag = opts.dryRun ? " (dry run)" : "";
+  ui.intro(
+    isExisting
+      ? `kanon: ${facts.packageName} (existing setup v${manifest.kanonVersion})${dryRunTag}`
+      : `kanon: set up ${facts.packageName} (${facts.stacks.join(", ")}, ${facts.packageManager})${dryRunTag}`,
   );
 
-  // 1. Skills configuration (fresh repo or --reconfigure)
-  let skills: SkillsConfig;
-  if (manifest !== undefined && !opts.reconfigure) {
-    skills = manifest.skills;
-  } else if (opts.yes) {
-    skills = manifest?.skills ?? {
-      mode: "team-vendored",
-      canonicalDir: ".agents/skills",
-      mirrors: [],
-      mirrorStrategy: "symlink",
-    };
-  } else {
-    const modeChoice = abortIfCancelled(
-      await p.select<SkillMode>({
-        message: "Commit shared skills (domain-modeling, codebase-design, greenlight) into this repo?",
-        initialValue: manifest?.skills.mode ?? "team-vendored",
-        options: [
-          {
-            value: "team-vendored",
-            label: "Yes, commit them here (Recommended for team repos)",
-            hint: "Teammates and CI get the same skills",
-          },
-          {
-            value: "personal-global",
-            label: "No, use my local global skills",
-            hint: "Install repo-specific skills only",
-          },
-        ],
-      }),
-    );
+  const installedIds = new Set<ComponentId>(
+    available.filter((d) => manifest?.components[d.id] !== undefined).map((d) => d.id),
+  );
 
-    const mirrorsChoice = abortIfCancelled(
-      await p.multiselect<SkillMirrorTarget>({
-        message:
-          "Skills install to .agents/skills/. Also link them for other tools? (Space to select, Enter to skip)",
-        required: false,
-        initialValues: [...(manifest?.skills.mirrors ?? [])],
-        options: [
-          { value: ".github/skills", label: ".github/skills (GitHub Copilot)" },
-          { value: ".cursor/skills", label: ".cursor/skills (Cursor)" },
-          { value: ".claude/skills", label: ".claude/skills (Claude Code)" },
-        ],
-      }),
-    );
+  // Baseline inspection for returning repos so kanon adapts automatically.
+  const baselinePlan = isExisting
+    ? computePlan({
+        facts,
+        manifest,
+        selectedComponents: [...installedIds],
+        optionsByComponent: new Map(),
+        skills: manifest.skills,
+        registry: COMPONENT_REGISTRY,
+        templatesDir,
+      })
+    : undefined;
+  const baselineAgentPlan = isExisting ? buildAgentPlan(facts.rootDir, manifest) : undefined;
+
+  let action: ReturningAction = "components";
+  let reconfigureSettings = !isExisting;
+  let pickComponents = !isExisting;
+  let syncStaleSkills = false;
+
+  if (isExisting && baselinePlan !== undefined && baselineAgentPlan !== undefined) {
+    const presetUpdates =
+      baselinePlan.counts.create + baselinePlan.counts.upgrade + baselinePlan.counts.patch;
+    const conflicts = baselinePlan.counts.conflict;
+    const pendingSkills = baselineAgentPlan.pending.length;
+    const staleSkills = baselineAgentPlan.stale.length;
+    const uninstalledCount = available.length - installedIds.size;
+    const hasPendingWork = presetUpdates > 0 || conflicts > 0 || pendingSkills > 0 || staleSkills > 0;
+
+    const statusBits = [
+      `Installed: ${installedIds.size}/${available.length} components`,
+      `Preset updates: ${presetUpdates}`,
+      ...(conflicts > 0 ? [`Conflicts: ${conflicts}`] : []),
+      `Pending skills: ${pendingSkills}`,
+      `Outdated skills: ${staleSkills}`,
+    ];
+    ui.note(statusBits.join("\n"), "Current Setup");
+
+    const menuOptions: SelectOption<ReturningAction>[] = [];
+    if (hasPendingWork) {
+      const workParts: string[] = [];
+      if (presetUpdates > 0) workParts.push(`${presetUpdates} preset update(s)`);
+      if (conflicts > 0) workParts.push(`${conflicts} conflict(s)`);
+      if (pendingSkills > 0) workParts.push(`${pendingSkills} pending skill(s)`);
+      if (staleSkills > 0) workParts.push(`${staleSkills} outdated skill(s)`);
+      menuOptions.push({
+        value: "update",
+        label: "Update presets and sync skills",
+        hint: workParts.join(", "),
+      });
+    }
+    menuOptions.push({
+      value: "components",
+      label: "Add or change components",
+      hint:
+        uninstalledCount > 0
+          ? `${uninstalledCount} more component(s) available`
+          : "Review all installed components",
+    });
+    menuOptions.push({
+      value: "settings",
+      label: "Change skill folders or agent CLI",
+      hint: `Currently ${manifest.skills.mode}, agent: ${manifest.agent?.runner ?? "not set"}`,
+    });
+    if (!hasPendingWork) {
+      menuOptions.push({
+        value: "exit",
+        label: "Everything is up to date, exit",
+      });
+    }
+
+    action = await ui.select<ReturningAction>({
+      message: "What do you want to do?",
+      initialValue: hasPendingWork ? "update" : "exit",
+      options: menuOptions,
+    });
+
+    if (action === "exit") {
+      ui.outro("Everything is already up to date.");
+      return 0;
+    }
+
+    reconfigureSettings = action === "settings";
+    pickComponents = action === "components";
+    syncStaleSkills = action === "update" && staleSkills > 0;
+  }
+
+  // 1. Skills configuration (fresh repo or "Change skill folders or agent CLI")
+  let skills: SkillsConfig;
+  if (!reconfigureSettings && manifest !== undefined) {
+    skills = manifest.skills;
+  } else {
+    const modeChoice = await ui.select<SkillMode>({
+      message: "Commit shared skills (domain-modeling, codebase-design, greenlight) into this repo?",
+      initialValue: manifest?.skills.mode ?? "team-vendored",
+      options: [
+        {
+          value: "team-vendored",
+          label: "Yes, commit them here (Recommended for team repos)",
+          hint: "Teammates and CI get the same skills",
+        },
+        {
+          value: "personal-global",
+          label: "No, use my local global skills",
+          hint: "Install repo-specific skills only",
+        },
+      ],
+    });
+
+    const mirrorsChoice = await ui.multiselect<SkillMirrorTarget>({
+      message:
+        "Skills install to .agents/skills/. Also link them for other tools? (Space to select, Enter to skip)",
+      required: false,
+      initialValues: [...(manifest?.skills.mirrors ?? [])],
+      options: [
+        { value: ".github/skills", label: ".github/skills (GitHub Copilot)" },
+        { value: ".cursor/skills", label: ".cursor/skills (Cursor)" },
+        { value: ".claude/skills", label: ".claude/skills (Claude Code)" },
+      ],
+    });
 
     let mirrorStrategy: MirrorStrategy = manifest?.skills.mirrorStrategy ?? "symlink";
     if (mirrorsChoice.length > 0) {
-      mirrorStrategy = abortIfCancelled(
-        await p.select<MirrorStrategy>({
-          message: "How should those folders stay in sync with .agents/skills/?",
-          initialValue: mirrorStrategy,
-          options: [
-            {
-              value: "symlink",
-              label: "Symlinks (Recommended on macOS)",
-              hint: "Point to .agents/skills/ without duplicating files",
-            },
-            {
-              value: "copy",
-              label: "Copy files (Windows)",
-              hint: "Write separate copies if teammates cannot use symlinks",
-            },
-          ],
-        }),
-      );
+      mirrorStrategy = await ui.select<MirrorStrategy>({
+        message: "How should those folders stay in sync with .agents/skills/?",
+        initialValue: mirrorStrategy,
+        options: [
+          {
+            value: "symlink",
+            label: "Symlinks (Recommended on macOS)",
+            hint: "Point to .agents/skills/ without duplicating files",
+          },
+          {
+            value: "copy",
+            label: "Copy files (Windows)",
+            hint: "Write separate copies if teammates cannot use symlinks",
+          },
+        ],
+      });
     }
 
     skills = {
@@ -141,76 +340,53 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     };
   }
 
-  // 2. Component selection grouped along the Poteto Pyramid
-  const installedIds = new Set<ComponentId>(
-    available.filter((d) => manifest?.components[d.id] !== undefined).map((d) => d.id),
-  );
-
-  const baselinePlan =
-    manifest !== undefined
-      ? computePlan({
-          facts,
-          manifest,
-          selectedComponents: [...installedIds],
-          optionsByComponent: new Map(),
-          skills,
-          registry: COMPONENT_REGISTRY,
-          templatesDir,
-        })
-      : undefined;
-
+  // 2. Component picker (fresh repo or "Add or change components")
   let selectedComponents: ComponentId[];
-  if (opts.yes) {
-    selectedComponents =
-      manifest !== undefined
-        ? [...installedIds]
-        : available.filter((d) => d.defaultSelected === true).map((d) => d.id);
+  if (!pickComponents && manifest !== undefined) {
+    selectedComponents = [...installedIds];
   } else {
-    const initialValues: ComponentId[] =
-      manifest !== undefined
-        ? [...installedIds]
-        : available.filter((d) => d.defaultSelected === true).map((d) => d.id);
+    const initialValues: ComponentId[] = isExisting
+      ? [...installedIds]
+      : available.filter((d) => d.defaultSelected === true).map((d) => d.id);
 
-    const picked = abortIfCancelled(
-      await p.multiselect<ComponentId>({
-        message: "Pick components to install or update (top-down along the Poteto Pyramid)",
-        initialValues,
-        options: available.map((def) => {
-          const isInstalled = installedIds.has(def.id);
-          const hasUpgrade = baselinePlan?.operations.some(
-            (op) =>
-              op.kind !== "install-packages" &&
-              op.kind !== "mirror-skills" &&
-              op.componentId === def.id &&
-              (op.kind === "upgrade" || op.kind === "patch-json" || op.kind === "patch-marker"),
-          );
-          const staleOp = baselinePlan?.operations.find(
-            (op) => op.kind === "flag-stale-agent" && op.componentId === def.id,
-          );
+    const picked = await ui.multiselect<ComponentId>({
+      message: "Pick components to install or update (top-down along the Poteto Pyramid)",
+      initialValues,
+      options: available.map((def) => {
+        const isInstalled = installedIds.has(def.id);
+        const hasUpgrade = baselinePlan?.operations.some(
+          (op) =>
+            op.kind !== "install-packages" &&
+            op.kind !== "mirror-skills" &&
+            op.componentId === def.id &&
+            (op.kind === "upgrade" || op.kind === "patch-json" || op.kind === "patch-marker"),
+        );
+        const staleOp = baselinePlan?.operations.find(
+          (op) => op.kind === "flag-stale-agent" && op.componentId === def.id,
+        );
 
-          let statusHint = def.mode === "hybrid" ? "Hybrid: CLI + Agent" : "CLI only";
-          if (isInstalled) {
-            if (hasUpgrade === true) {
-              statusHint = "installed, upgrade available";
-            } else if (staleOp?.kind === "flag-stale-agent") {
-              statusHint = `installed, stale (${staleOp.commitsBehind} commits)`;
-            } else {
-              statusHint = "installed, up to date";
-            }
+        let statusHint = def.mode === "hybrid" ? "CLI + Agent" : "CLI only";
+        if (isInstalled) {
+          if (hasUpgrade === true) {
+            statusHint = "installed, upgrade available";
+          } else if (staleOp?.kind === "flag-stale-agent") {
+            statusHint = `installed, outdated (${staleOp.commitsBehind} commits)`;
+          } else {
+            statusHint = "installed, up to date";
           }
+        }
 
-          return {
-            value: def.id,
-            label: `L${def.layer} (${PYRAMID_LAYER_NAMES[def.layer]}): ${def.id}`,
-            hint: `${statusHint} | ${def.summary}`,
-          };
-        }),
+        return {
+          value: def.id,
+          label: `L${def.layer} (${PYRAMID_LAYER_NAMES[def.layer]}): ${def.id}`,
+          hint: `${statusHint} | ${def.summary}`,
+        };
       }),
-    );
+    });
     selectedComponents = [...picked];
   }
 
-  // 3. Automated agent runner configuration (for Hybrid components)
+  // 3. Automated agent CLI runner selection
   const hasHybridSelected = selectedComponents.some(
     (id) => available.find((d) => d.id === id)?.mode === "hybrid",
   );
@@ -223,43 +399,34 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       runner: opts.agentOverride,
       ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
     };
-  } else if (hasHybridSelected && (manifest?.agent === undefined || opts.reconfigure)) {
+  } else if (hasHybridSelected && (manifest?.agent === undefined || reconfigureSettings)) {
     const defaultRunner = manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners);
-    if (opts.yes) {
-      agentConfig = {
-        runner: defaultRunner,
-        ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
-      };
-    } else {
-      const availableOptions = detectedRunners
-        .filter((r) => r.available)
-        .map((r) => ({
-          value: r.id,
-          label: `${r.id} (${r.version ?? "installed"})`,
-          hint: "Runs automatically at the end of this wizard",
-        }));
+    const availableOptions = detectedRunners
+      .filter((r) => r.available)
+      .map((r) => ({
+        value: r.id,
+        label: `${r.id} (${r.version ?? "installed"})`,
+        hint: "Runs automatically at the end of this wizard",
+      }));
 
-      const chosenRunner = abortIfCancelled(
-        await p.select<AgentRunnerId>({
-          message:
-            "Which agent CLI should generate the repo-specific skills (verify-<app>, debug-<app>, domain-model)?",
-          initialValue: defaultRunner,
-          options: [
-            ...availableOptions,
-            {
-              value: "manual",
-              label: "None, I will run /kanon-bootstrap myself",
-              hint: "Save tasks to .kanon.json without running an agent now",
-            },
-          ],
-        }),
-      );
+    const chosenRunner = await ui.select<AgentRunnerId>({
+      message:
+        "Which agent CLI should generate the repo-specific skills (verify-<app>, debug-<app>, domain-model)?",
+      initialValue: defaultRunner,
+      options: [
+        ...availableOptions,
+        {
+          value: "manual",
+          label: "None, I will run /kanon-bootstrap myself",
+          hint: "Save tasks to .kanon.json without running an agent now",
+        },
+      ],
+    });
 
-      agentConfig = {
-        runner: chosenRunner,
-        ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
-      };
-    }
+    agentConfig = {
+      runner: chosenRunner,
+      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+    };
   } else if (agentConfig !== undefined && opts.modelOverride !== undefined) {
     agentConfig = {
       ...agentConfig,
@@ -267,93 +434,75 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     };
   }
 
-  // 4. Collect minimal repo-specific options for newly selected components (or when --reconfigure)
+  // 4. Minimal repo-specific options for newly selected components (or when changing settings)
   const optionsByComponent = new Map<ComponentId, Record<string, unknown>>();
-  if (!opts.yes) {
-    const needsConfig = (id: ComponentId): boolean =>
-      selectedComponents.includes(id) && (!installedIds.has(id) || opts.reconfigure);
+  const needsConfig = (id: ComponentId): boolean =>
+    selectedComponents.includes(id) && (!installedIds.has(id) || reconfigureSettings);
 
-    if (needsConfig("runtime-verification")) {
-      const appName = abortIfCancelled(
-        await p.text({
-          message: "App name for verify-<app> skill",
-          initialValue: facts.packageName,
-          validate: (v) => (v.trim().length === 0 ? "App name is required" : undefined),
-        }),
-      );
-      const surface = abortIfCancelled(
-        await p.select<"web" | "cli" | "api" | "desktop" | "mobile">({
-          message: "What kind of app is this? (sets how verify-<app> drives it)",
-          initialValue: facts.frameworks.includes("react") ? "web" : "cli",
-          options: [
-            { value: "web", label: "Web UI (browser / Playwright / CDP)" },
-            { value: "cli", label: "CLI / TUI (isolated PTY / shell)" },
-            { value: "api", label: "HTTP / API service" },
-            { value: "desktop", label: "Desktop app (Electron / native)" },
-            { value: "mobile", label: "Mobile app (iOS / Android)" },
-          ],
-        }),
-      );
-      optionsByComponent.set("runtime-verification", { appName: appName.trim(), surface });
-    }
-
-    if (needsConfig("debug-skill")) {
-      const defaultApp =
-        typeof optionsByComponent.get("runtime-verification")?.["appName"] === "string"
-          ? String(optionsByComponent.get("runtime-verification")?.["appName"])
-          : facts.packageName;
-      const appName = abortIfCancelled(
-        await p.text({
-          message: "App name for debug-<app> skill",
-          initialValue: defaultApp,
-          validate: (v) => (v.trim().length === 0 ? "App name is required" : undefined),
-        }),
-      );
-      optionsByComponent.set("debug-skill", { appName: appName.trim() });
-    }
-
-    if (needsConfig("ui-fuzzing-bombadil")) {
-      const targetUrl = abortIfCancelled(
-        await p.text({
-          message: "Local dev URL for Bombadil UI fuzzing",
-          initialValue: "http://localhost:3000",
-        }),
-      );
-      const includeCiJob = abortIfCancelled(
-        await p.confirm({
-          message: "Add a scheduled/manual GitHub Actions workflow for Bombadil?",
-          initialValue: false,
-        }),
-      );
-      optionsByComponent.set("ui-fuzzing-bombadil", {
-        targetUrl: targetUrl.trim(),
-        timeLimit: "1m",
-        includeCiJob,
-      });
-    }
-
-    if (needsConfig("formal-verification")) {
-      const areaName = abortIfCancelled(
-        await p.text({
-          message: "Target area name for verify-formal-<area>",
-          initialValue: "core",
-        }),
-      );
-      const tool = abortIfCancelled(
-        await p.select<"tla+" | "lean4">({
-          message: "Primary formal verification toolchain",
-          initialValue: "tla+",
-          options: [
-            { value: "tla+", label: "TLA+ / TLC (concurrency, retries, state machines)" },
-            { value: "lean4", label: "Lean 4 (unbounded algorithm proofs)" },
-          ],
-        }),
-      );
-      optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
-    }
+  if (needsConfig("runtime-verification")) {
+    const appName = await ui.text({
+      message: "App name for verify-<app> skill",
+      initialValue: facts.packageName,
+      validate: (v) => (v.trim().length === 0 ? "App name is required" : undefined),
+    });
+    const surface = await ui.select<"web" | "cli" | "api" | "desktop" | "mobile">({
+      message: "What kind of app is this? (sets how verify-<app> drives it)",
+      initialValue: facts.frameworks.includes("react") ? "web" : "cli",
+      options: [
+        { value: "web", label: "Web UI (browser / Playwright / CDP)" },
+        { value: "cli", label: "CLI / TUI (isolated PTY / shell)" },
+        { value: "api", label: "HTTP / API service" },
+        { value: "desktop", label: "Desktop app (Electron / native)" },
+        { value: "mobile", label: "Mobile app (iOS / Android)" },
+      ],
+    });
+    optionsByComponent.set("runtime-verification", { appName: appName.trim(), surface });
   }
 
-  // 5. Plan preview
+  if (needsConfig("debug-skill")) {
+    const runtimeApp = optionsByComponent.get("runtime-verification")?.["appName"];
+    const defaultApp = typeof runtimeApp === "string" ? runtimeApp : facts.packageName;
+    const appName = await ui.text({
+      message: "App name for debug-<app> skill",
+      initialValue: defaultApp,
+      validate: (v) => (v.trim().length === 0 ? "App name is required" : undefined),
+    });
+    optionsByComponent.set("debug-skill", { appName: appName.trim() });
+  }
+
+  if (needsConfig("ui-fuzzing-bombadil")) {
+    const targetUrl = await ui.text({
+      message: "Local dev URL for Bombadil UI fuzzing",
+      initialValue: "http://localhost:3000",
+    });
+    const includeCiJob = await ui.confirm({
+      message: "Add a scheduled/manual GitHub Actions workflow for Bombadil?",
+      initialValue: false,
+    });
+    optionsByComponent.set("ui-fuzzing-bombadil", {
+      targetUrl: targetUrl.trim(),
+      timeLimit: "1m",
+      includeCiJob,
+    });
+  }
+
+  if (needsConfig("formal-verification")) {
+    const areaName = await ui.text({
+      message: "Target area name for verify-formal-<area>",
+      initialValue: "core",
+    });
+    const tool = await ui.select<"tla+" | "lean4">({
+      message: "Primary formal verification toolchain",
+      initialValue: "tla+",
+      options: [
+        { value: "tla+", label: "TLA+ / TLC (concurrency, retries, state machines)" },
+        { value: "lean4", label: "Lean 4 (unbounded algorithm proofs)" },
+      ],
+    });
+    optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
+  }
+
+  // 5. Compute and display plan
   const plan = computePlan({
     facts,
     manifest,
@@ -365,7 +514,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     templatesDir,
   });
 
-  p.note(formatPlan(plan), "Reconciliation Plan");
+  ui.note(formatPlan(plan), opts.dryRun ? "Dry-Run Plan (No Changes Written)" : "Plan");
 
   const hasDeterministicChanges =
     plan.counts.create > 0 ||
@@ -373,51 +522,48 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     plan.counts.patch > 0 ||
     plan.counts.conflict > 0 ||
     plan.operations.some((op) => op.kind === "install-packages" || op.kind === "mirror-skills") ||
-    manifest === undefined;
-
-  const shouldSyncStale =
-    opts.includeStale ||
-    (!opts.yes &&
-      plan.counts.staleAgent > 0 &&
-      agentConfig !== undefined &&
-      isExecutableAgentRunner(agentConfig.runner) &&
-      abortIfCancelled(
-        await p.confirm({
-          message: `Update ${plan.counts.staleAgent} outdated skill(s) with ${agentConfig.runner}?`,
-          initialValue: true,
-        }),
-      ));
+    manifest === undefined ||
+    reconfigureSettings;
 
   const executableRunner =
     !opts.noAgent && agentConfig !== undefined && isExecutableAgentRunner(agentConfig.runner)
       ? agentConfig.runner
       : undefined;
 
+  if (!syncStaleSkills && plan.counts.staleAgent > 0 && executableRunner !== undefined && !opts.dryRun) {
+    syncStaleSkills = await ui.confirm({
+      message: `Update ${plan.counts.staleAgent} outdated skill(s) with ${executableRunner}?`,
+      initialValue: true,
+    });
+  }
+
   const agentRunnerToRun =
     executableRunner !== undefined &&
-    (plan.counts.queueAgent > 0 || (shouldSyncStale && plan.counts.staleAgent > 0))
+    (plan.counts.queueAgent > 0 || (syncStaleSkills && plan.counts.staleAgent > 0))
       ? executableRunner
       : undefined;
 
+  if (opts.dryRun) {
+    ui.outro("Dry run complete. No files were written and no agent was executed.");
+    return plan.counts.conflict > 0 ? 3 : 0;
+  }
+
   if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
-    p.outro("Repository is already in sync with kanon.");
+    ui.outro("Everything is already up to date.");
     return 0;
   }
 
-  if (!opts.yes) {
-    const proceed = abortIfCancelled(
-      await p.confirm({
-        message:
-          agentRunnerToRun !== undefined
-            ? `Write these files and run ${agentRunnerToRun} to generate the repo-specific skills?`
-            : "Write these files now?",
-        initialValue: true,
-      }),
-    );
-    if (!proceed) {
-      p.cancel("No changes written.");
-      return 0;
-    }
+  const proceed = await ui.confirm({
+    message:
+      agentRunnerToRun !== undefined
+        ? `Write these files and run ${agentRunnerToRun} to generate or update the repo-specific skills?`
+        : "Write these files now?",
+    initialValue: true,
+  });
+
+  if (!proceed) {
+    ui.cancel("No changes written.");
+    return 0;
   }
 
   // 6. Phase 1: Deterministic apply
@@ -428,23 +574,17 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     const stackAdapter = getStackAdapter(primaryStack);
     const result = await applyPlan(plan, {
       skipInstall: opts.skipInstall,
-      forceConflicts: opts.forceConflicts,
       ...(stackAdapter !== undefined ? { stackAdapter } : {}),
       resolveConflict: async (op) => {
-        if (opts.yes) {
-          return "skip";
-        }
-        const decision = abortIfCancelled(
-          await p.select<ConflictResolution>({
-            message: `Conflict on managed file ${op.path} (edited locally and updated in kanon):`,
-            initialValue: "keep",
-            options: [
-              { value: "keep", label: "Keep local file (skip update)" },
-              { value: "backup-overwrite", label: "Backup local (.kanon.bak) and apply update" },
-              { value: "overwrite", label: "Overwrite with new managed base" },
-            ],
-          }),
-        );
+        const decision = await ui.select<ConflictResolution>({
+          message: `Conflict on managed file ${op.path} (edited locally and updated in kanon):`,
+          initialValue: "keep",
+          options: [
+            { value: "keep", label: "Keep local file (skip update)" },
+            { value: "backup-overwrite", label: "Backup local (.kanon.bak) and apply update" },
+            { value: "overwrite", label: "Overwrite with new managed base" },
+          ],
+        });
         return decision;
       },
     });
@@ -452,7 +592,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     writtenCount = result.writtenFiles.length;
   }
 
-  // 7. Phase 2: Automated Hybrid Agent Execution (with deterministic validation + retry + checkpointing)
+  // 7. Phase 2: Automated agent execution (per-task validation + retry + syncCommit checkpointing)
   let agentFailed = false;
   if (agentRunnerToRun !== undefined) {
     const freshFacts = inspectRepo(facts.rootDir);
@@ -461,40 +601,39 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       facts: freshFacts,
       runner: agentRunnerToRun,
       ...(agentConfig?.model !== undefined ? { model: agentConfig.model } : {}),
-      includeStale: shouldSyncStale,
+      includeStale: syncStaleSkills,
+      maxRetries: opts.maxRetries,
       ...(opts.spawnAgent !== undefined ? { spawnAgent: opts.spawnAgent } : {}),
       onTaskStart: (task, attempt, maxAttempts) => {
         const retryTag = attempt > 1 ? ` (retry ${attempt}/${maxAttempts})` : "";
-        p.log.step(
+        ui.logStep(
           `Running ${pc.bold(task.componentId)} via ${pc.cyan(agentRunnerToRun)} (/${task.skill})${retryTag}`,
         );
       },
       onTaskResult: (outcome) => {
         if (outcome.status === "completed") {
-          p.log.success(
+          ui.logSuccess(
             `Verified and stamped ${outcome.componentId} (${outcome.syncCommit?.slice(0, 7) ?? "no-git"})`,
           );
         } else {
-          p.log.error(
-            `Failed ${outcome.componentId}: ${outcome.errors.join("; ")}`,
-          );
+          ui.logError(`Failed ${outcome.componentId}: ${outcome.errors.join("; ")}`);
         }
       },
     });
-    p.note(formatAutomatedSummary(summary), "Automated Hybrid Results");
+    ui.note(formatAutomatedSummary(summary), "Automated Skill Generation");
     agentFailed = !summary.allSucceeded;
   }
 
-  // 8. Phase 3: Final deterministic gate check (./check.sh)
+  // 8. Phase 3: Final gate check (./check.sh)
   let gateFailed = false;
   const checkScript = resolve(facts.rootDir, "check.sh");
   if (!opts.skipCheck && !opts.skipInstall && existsSync(checkScript)) {
-    p.log.step("Running repository gate (./check.sh)");
+    ui.logStep("Running repository gate (./check.sh)");
     try {
       execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
-      p.log.success("Repository gate passed (./check.sh)");
+      ui.logSuccess("Repository gate passed (./check.sh)");
     } catch {
-      p.log.error("Repository gate failed (./check.sh). Review output above.");
+      ui.logError("Repository gate failed (./check.sh). Review output above.");
       gateFailed = true;
     }
   }
@@ -505,20 +644,20 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
   if (agentRunnerToRun === undefined && plan.counts.queueAgent > 0) {
     closing.push(
-      `Queued ${plan.counts.queueAgent} Hybrid task(s); run ${pc.bold("kanon bootstrap")} or ${pc.bold("/kanon-bootstrap")} whenever ready.`,
+      `Queued ${plan.counts.queueAgent} repo-specific skill task(s); re-run \`kanon\` or \`/kanon-bootstrap\` when ready.`,
     );
   }
   if (hadUnresolvedConflicts) {
-    closing.push("Some managed conflicts were skipped; resolve and re-run.");
+    closing.push("Some managed conflicts were skipped; re-run `kanon` to resolve them.");
   }
   if (agentFailed) {
-    closing.push("One or more Hybrid tasks failed validation; re-run `kanon bootstrap` to resume only unfinished tasks.");
+    closing.push("One or more skill tasks failed validation; re-run `kanon` to resume only unfinished tasks.");
   }
   if (closing.length === 0) {
-    closing.push("All deterministic and Hybrid layers are complete and verified.");
+    closing.push("All layers are complete and verified.");
   }
 
-  p.outro(closing.join(" "));
+  ui.outro(closing.join(" "));
   if (hadUnresolvedConflicts) return 3;
   if (agentFailed || gateFailed) return 1;
   return 0;

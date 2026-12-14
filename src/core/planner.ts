@@ -425,7 +425,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     }
   }
 
-  // Preserve previously installed components that were not part of a partial run (e.g. `kanon upgrade --only lint-rules`).
+  // Preserve previously installed components when a partial selection is reconciled.
   if (input.manifest !== undefined) {
     for (const id of COMPONENT_IDS) {
       const prevRec = input.manifest.components[id];

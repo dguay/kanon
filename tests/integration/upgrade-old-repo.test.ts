@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../../src/cli/index.js";
 import { loadManifest, saveManifest } from "../../src/core/manifest.js";
 import { hashContent } from "../../src/core/types.js";
+import { createScriptedPrompts } from "../helpers/scripted-prompts.js";
 
 const tempDirs: string[] = [];
 
@@ -28,12 +29,14 @@ afterEach(() => {
   }
 });
 
-describe("upgrading old repos and adding new components", () => {
-  it("auto-upgrades outdated managed lint rules, preserves repo overrides, skips up-to-date items, and adds new components", async () => {
+describe("returning repo auto-detection, upgrades, conflicts, and adding components", () => {
+  it("detects .kanon.json automatically, upgrades outdated lint rules, preserves repo overrides, handles conflicts, and adds new components", async () => {
     const repo = createLegacyRepo();
 
-    // Initialize default subset non-interactively
-    const initCode = await runCli(["wizard", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
+    // 1. Fresh setup via single `kanon` command
+    const initCode = await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts(),
+    });
     expect(initCode).toBe(0);
 
     // Add repo-specific override to scaffold-once eslint.config.mjs
@@ -68,18 +71,27 @@ describe("upgrading old repos and adding new components", () => {
       },
     });
 
-    // Plan must report changes pending (exit 2)
-    expect(await runCli(["plan", "--cwd", repo])).toBe(2);
-
-    // Upgrade must cleanly replace .kanon/eslint.base.mjs while preserving eslint.config.mjs overrides
-    const upgradeCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
+    // 2. Returning `kanon` run auto-detects .kanon.json, defaults to "update", and upgrades .kanon/eslint.base.mjs cleanly
+    let sawActionMenu = false;
+    const upgradeCode = await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) => {
+          if (msg === "What do you want to do?") {
+            sawActionMenu = true;
+            expect(initial).toBe("update");
+          }
+          return initial ?? "update";
+        },
+      }),
+    });
+    expect(sawActionMenu).toBe(true);
     expect(upgradeCode).toBe(0);
 
     const upgradedBase = readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8");
     expect(upgradedBase).toContain("@typescript-eslint/consistent-type-assertions");
     expect(readFileSync(join(repo, "eslint.config.mjs"), "utf8")).toContain("REPO OVERRIDE");
 
-    // Simulate a conflict: local edit on managed file + outdated baseHash -> non-interactive upgrade fails safe (exit 3)
+    // 3. Conflict handling: local edit on managed file + outdated baseHash -> keep skips safely, backup-overwrite backs up and updates
     const localHack = "// local human hack inside managed file\n";
     writeFileSync(join(repo, ".kanon/eslint.base.mjs"), localHack);
     const afterUpgradeManifest = loadManifest(repo)!;
@@ -100,19 +112,36 @@ describe("upgrading old repos and adding new components", () => {
       },
     });
 
-    const conflictCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
-    expect(conflictCode).toBe(3);
+    const keepCode = await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) => (msg.startsWith("Conflict on managed file") ? "keep" : (initial ?? "update")),
+      }),
+    });
+    expect(keepCode).toBe(3);
     expect(readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8")).toBe(localHack);
 
-    // Force overwrite resolves conflict cleanly
-    expect(await runCli(["upgrade", "--cwd", repo, "--yes", "--force", "--skip-install", "--no-agent"])).toBe(0);
+    const backupCode = await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) =>
+          msg.startsWith("Conflict on managed file") ? "backup-overwrite" : (initial ?? "update"),
+      }),
+    });
+    expect(backupCode).toBe(0);
+    expect(existsSync(join(repo, ".kanon/eslint.base.mjs.kanon.bak"))).toBe(true);
     expect(readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8")).toContain(
       "createKanonEslintConfig",
     );
 
-    // Adding a never-installed component (codemods) works without disturbing existing components
+    // 4. Adding a never-installed component (`codemods`) via the returning menu
     expect(existsSync(join(repo, "sgconfig.yml"))).toBe(false);
-    expect(await runCli(["add", "codemods", "--cwd", repo, "--yes", "--skip-install", "--no-agent"])).toBe(0);
+    const addCode = await runCli(["--cwd", repo, "--skip-install", "--no-agent"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) => (msg === "What do you want to do?" ? "components" : (initial ?? "update")),
+        multiselect: (msg, initial) =>
+          msg.startsWith("Pick components") ? [...(initial ?? []), "codemods"] : (initial ?? []),
+      }),
+    });
+    expect(addCode).toBe(0);
     expect(existsSync(join(repo, "sgconfig.yml"))).toBe(true);
     expect(readFileSync(join(repo, "eslint.config.mjs"), "utf8")).toContain("REPO OVERRIDE");
   });

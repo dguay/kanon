@@ -7,6 +7,7 @@ import { runCli } from "../../src/cli/index.js";
 import { buildAgentPlan } from "../../src/core/agent-bridge.js";
 import { buildAgentCommand, type AgentSpawnSpec } from "../../src/core/agent-runner.js";
 import { loadManifest } from "../../src/core/manifest.js";
+import { createScriptedPrompts } from "../helpers/scripted-prompts.js";
 
 const tempDirs: string[] = [];
 
@@ -31,7 +32,7 @@ afterEach(() => {
   }
 });
 
-describe("automated wizard CLI orchestration", () => {
+describe("automated adaptive kanon wizard", () => {
   it("builds verified headless commands for claude, codex, opencode, and copilot", () => {
     const claude = buildAgentCommand("claude", "do task", "/repo", "claude-opus-5-5");
     expect(claude.command).toBe("claude");
@@ -55,7 +56,7 @@ describe("automated wizard CLI orchestration", () => {
     expect(copilot.args).toEqual(["-p", "do task"]);
   });
 
-  it("runs deterministic + Hybrid tasks end-to-end, retries on unreplaced stubs, checkpoints per task, and syncs stale artifacts", async () => {
+  it("runs deterministic + Hybrid skills in one pass, retries on unreplaced stubs, exits clean on re-run, and syncs outdated skills automatically", async () => {
     const repo = createGitRepo();
     const seenPrompts: string[] = [];
     let verifyAttempt = 0;
@@ -74,10 +75,8 @@ describe("automated wizard CLI orchestration", () => {
       if (spec.prompt.includes("- Component: runtime-verification")) {
         verifyAttempt += 1;
         if (verifyAttempt === 1) {
-          // Simulate an agent forgetting to replace the stub on attempt 1 -> validator MUST reject & retry!
           return Promise.resolve({ exitCode: 0 });
         }
-        // Attempt 2 must include exact deterministic validation error feedback
         expect(spec.prompt).toContain("Previous Attempt Failed Deterministic Validation");
         expect(spec.prompt).toContain("Pending /kanon-bootstrap");
         writeFileSync(
@@ -120,11 +119,11 @@ Check env vars and inspect structured logs cleanly.
       return Promise.resolve({ exitCode: 1, errorMessage: "unexpected component" });
     };
 
-    // Single automated wizard run completes deterministic + all 3 Hybrid components
-    const code = await runCli(
-      ["wizard", "--cwd", repo, "--yes", "--skip-install", "--agent", "claude"],
-      { spawnAgent: fakeSpawner },
-    );
+    // 1. Fresh run completes deterministic + all 3 Hybrid components
+    const code = await runCli(["--cwd", repo, "--skip-install", "--agent", "claude"], {
+      prompts: createScriptedPrompts(),
+      spawnAgent: fakeSpawner,
+    });
     expect(code).toBe(0);
     expect(verifyAttempt).toBe(2);
 
@@ -139,37 +138,48 @@ Check env vars and inspect structured logs cleanly.
       "debug-skill",
     ]);
 
-    // Re-running wizard is a 100% no-op (zero agent invocations!)
+    // 2. Re-running `kanon` detects everything is up to date -> defaults to "exit", zero agent calls
     const promptsBeforeRerun = seenPrompts.length;
-    const rerunCode = await runCli(
-      ["wizard", "--cwd", repo, "--yes", "--skip-install"],
-      { spawnAgent: fakeSpawner },
-    );
+    const rerunCode = await runCli(["--cwd", repo, "--skip-install"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) => {
+          if (msg === "What do you want to do?") {
+            expect(initial).toBe("exit");
+          }
+          return initial ?? "exit";
+        },
+      }),
+      spawnAgent: fakeSpawner,
+    });
     expect(rerunCode).toBe(0);
     expect(seenPrompts.length).toBe(promptsBeforeRerun);
 
-    // Commit a source change -> triggers staleness -> `kanon bootstrap --include-stale` syncs automatically
+    // 3. Commit a source change -> re-running `kanon` auto-detects outdated skills, defaults to "update", and runs maintenance
     writeFileSync(join(repo, "src/index.ts"), "export const run = (): string => 'v2';\n");
     execFileSync("git", ["add", "src/index.ts"], { cwd: repo, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "change src"], { cwd: repo, stdio: "ignore" });
 
     let staleSyncCalls = 0;
-    const syncCode = await runCli(
-      ["bootstrap", "--cwd", repo, "--include-stale", "--only", "runtime-verification"],
-      {
-        spawnAgent: (spec) => {
-          staleSyncCalls += 1;
-          expect(spec.prompt).toContain("maintenance sync");
-          expect(spec.prompt).toContain("maintain-verification-skill");
-          return Promise.resolve({ exitCode: 0 });
+    const syncCode = await runCli(["--cwd", repo, "--skip-install"], {
+      prompts: createScriptedPrompts({
+        select: (msg, initial) => {
+          if (msg === "What do you want to do?") {
+            expect(initial).toBe("update");
+          }
+          return initial ?? "update";
         },
+      }),
+      spawnAgent: (spec) => {
+        staleSyncCalls += 1;
+        expect(spec.prompt).toContain("maintenance sync");
+        return Promise.resolve({ exitCode: 0 });
       },
-    );
+    });
     expect(syncCode).toBe(0);
-    expect(staleSyncCalls).toBe(1);
+    expect(staleSyncCalls).toBe(3);
 
     const afterSync = buildAgentPlan(repo, loadManifest(repo)!);
-    expect(afterSync.stale.some((t) => t.componentId === "runtime-verification")).toBe(false);
+    expect(afterSync.stale).toEqual([]);
     expect(readFileSync(join(repo, ".agents/skills/verify-auto-app/SKILL.md"), "utf8")).toContain(
       "name: verify-auto-app",
     );
