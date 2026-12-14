@@ -2,7 +2,9 @@ import pc from "picocolors";
 import type { AgentPlanPayload } from "../core/agent-bridge.js";
 import type { AutomatedRunSummary } from "../core/agent-runner.js";
 import {
+  MANIFEST_FILENAME,
   PYRAMID_LAYER_NAMES,
+  type AgentRunnerId,
   type ComponentDefinition,
   type KanonManifest,
   type PlannedOp,
@@ -10,62 +12,149 @@ import {
   type ReconciliationPlan,
 } from "../core/types.js";
 
-export function formatPlan(plan: ReconciliationPlan): string {
+interface FormatPlanOptions {
+  readonly agentRunner?: AgentRunnerId;
+  readonly includeStale?: boolean;
+  readonly skipInstall?: boolean;
+}
+
+export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {}): string {
   const lines: string[] = [];
   const c = plan.counts;
+
+  lines.push(`${pc.bold("Target repo:")} ${plan.rootDir}`);
 
   const summaryParts = [
     pc.green(`${c.create} create`),
     pc.cyan(`${c.upgrade} upgrade`),
     pc.blue(`${c.patch} patch`),
-    pc.yellow(`${c.conflict} conflict`),
+    ...(c.conflict > 0 ? [pc.red(`${c.conflict} conflict`)] : []),
+    ...(c.localDrift > 0 ? [pc.yellow(`${c.localDrift} local drift`)] : []),
     pc.dim(`${c.noop} up-to-date`),
   ];
-  if (c.queueAgent > 0) summaryParts.push(pc.magenta(`${c.queueAgent} agent-queued`));
-  if (c.staleAgent > 0) summaryParts.push(pc.yellow(`${c.staleAgent} stale-agent`));
+  lines.push(`${pc.bold("Summary:")} ${summaryParts.join(", ")}`);
 
-  lines.push(`${pc.bold("Plan summary:")} ${summaryParts.join(", ")}`);
+  const fileOps = plan.operations.filter(
+    (op): op is Extract<
+      PlannedOp,
+      { kind: "create" | "upgrade" | "patch-json" | "patch-marker" | "conflict" | "local-drift" }
+    > =>
+      op.kind === "create" ||
+      op.kind === "upgrade" ||
+      op.kind === "patch-json" ||
+      op.kind === "patch-marker" ||
+      op.kind === "conflict" ||
+      op.kind === "local-drift",
+  );
 
-  const visibleOps = plan.operations.filter((op) => op.kind !== "noop");
-  if (visibleOps.length === 0) {
-    lines.push(pc.green("Everything is already up to date. Zero mutations required."));
+  const pkgOps = plan.operations.filter(
+    (op): op is Extract<PlannedOp, { kind: "install-packages" }> => op.kind === "install-packages",
+  );
+  const mirrorOps = plan.operations.filter(
+    (op): op is Extract<PlannedOp, { kind: "mirror-skills" }> => op.kind === "mirror-skills",
+  );
+  const queueOps = plan.operations.filter(
+    (op): op is Extract<PlannedOp, { kind: "queue-agent" }> => op.kind === "queue-agent",
+  );
+  const staleOps = plan.operations.filter(
+    (op): op is Extract<PlannedOp, { kind: "flag-stale-agent" }> => op.kind === "flag-stale-agent",
+  );
+
+  const hasAnyWork =
+    fileOps.length > 0 ||
+    pkgOps.length > 0 ||
+    mirrorOps.length > 0 ||
+    queueOps.length > 0 ||
+    staleOps.length > 0;
+
+  if (!hasAnyWork) {
+    lines.push(pc.green("Everything is already up to date. Nothing will be written."));
     return lines.join("\n");
   }
 
-  lines.push("");
-  for (const op of visibleOps) {
-    lines.push(formatSingleOp(op));
+  // 1. Files and exact destination paths
+  if (fileOps.length > 0) {
+    lines.push("");
+    lines.push(pc.bold("Files to write or update (path):"));
+    for (const op of fileOps) {
+      lines.push(formatFileOp(op));
+    }
+    lines.push(`  ${pc.blue("MANIFEST")} ${MANIFEST_FILENAME} ${pc.dim("(kanon state & file hashes)")}`);
+  }
+
+  // 2. Linked skill folders with exact target paths
+  if (mirrorOps.length > 0) {
+    lines.push("");
+    lines.push(pc.bold("Skill folder links (path):"));
+    for (const op of mirrorOps) {
+      for (const mirrorDir of op.mirrors) {
+        for (const skillName of op.skillNames) {
+          lines.push(
+            `  ${pc.blue(op.strategy.toUpperCase().padEnd(8))} ${mirrorDir}/${skillName} -> ${op.canonicalDir}/${skillName}`,
+          );
+        }
+      }
+    }
+  }
+
+  // 3. Packages to install into package.json
+  if (pkgOps.length > 0) {
+    lines.push("");
+    const skipNote = opts.skipInstall === true ? pc.dim(" (skipped via --skip-install)") : "";
+    lines.push(`${pc.bold("Packages (package.json):")}${skipNote}`);
+    for (const op of pkgOps) {
+      for (const pkg of op.devPackages) {
+        lines.push(`  ${pc.blue("DEVDEP")}   ${pkg.name}@${pkg.version} ${pc.dim(`(${op.packageManager})`)}`);
+      }
+      for (const pkg of op.prodPackages) {
+        lines.push(`  ${pc.blue("DEP")}      ${pkg.name}@${pkg.version} ${pc.dim(`(${op.packageManager})`)}`);
+      }
+    }
+  }
+
+  // 4. Repo-specific skills to generate or sync with agent CLI
+  if (queueOps.length > 0 || staleOps.length > 0) {
+    lines.push("");
+    const runnerLabel =
+      opts.agentRunner !== undefined && opts.agentRunner !== "manual"
+        ? `will run via ${opts.agentRunner}`
+        : "queued for /kanon-bootstrap";
+    lines.push(`${pc.bold("Repo-specific skills")} ${pc.dim(`(${runnerLabel})`)}:`);
+    for (const op of queueOps) {
+      lines.push(
+        `  ${pc.magenta("GENERATE")} ${op.task.expectedPaths.join(", ")} ${pc.dim(`(${op.componentId} via /${op.skill})`)}`,
+      );
+    }
+    for (const op of staleOps) {
+      const actionTag = opts.includeStale === true ? pc.yellow("SYNC    ") : pc.yellow("OUTDATED");
+      lines.push(
+        `  ${actionTag} ${op.coveredPaths.join(", ")} ${pc.dim(`(${op.componentId}, +${op.commitsBehind} commits via /${op.maintainSkill})`)}`,
+      );
+    }
   }
 
   return lines.join("\n");
 }
 
-function formatSingleOp(op: PlannedOp): string {
+function formatFileOp(
+  op: Extract<
+    PlannedOp,
+    { kind: "create" | "upgrade" | "patch-json" | "patch-marker" | "conflict" | "local-drift" }
+  >,
+): string {
   switch (op.kind) {
     case "create":
-      return `  ${pc.green("CREATE")}   ${op.path} ${pc.dim(`(${op.componentId}, ${op.ownership})`)}`;
+      return `  ${pc.green("CREATE  ")} ${op.path} ${pc.dim(`(${op.componentId}, ${op.ownership})`)}`;
     case "upgrade":
-      return `  ${pc.cyan("UPGRADE")}  ${op.path} ${pc.dim(`(${op.componentId}, managed preset updated)`)}`;
+      return `  ${pc.cyan("UPGRADE ")} ${op.path} ${pc.dim(`(${op.componentId}, managed preset)`)}`;
     case "patch-json":
-      return `  ${pc.blue("PATCH")}    ${op.path} ${pc.dim(`(${op.componentId}: ${op.changedKeys.join(", ")})`)}`;
+      return `  ${pc.blue("PATCH   ")} ${op.path} ${pc.dim(`(${op.componentId}: ${op.changedKeys.join(", ")})`)}`;
     case "patch-marker":
-      return `  ${pc.blue("PATCH")}    ${op.path} ${pc.dim(`(${op.componentId}, block: ${op.markerId})`)}`;
+      return `  ${pc.blue("PATCH   ")} ${op.path} ${pc.dim(`(${op.componentId}, block: ${op.markerId})`)}`;
     case "local-drift":
-      return `  ${pc.yellow("DRIFT")}    ${op.path} ${pc.dim(`(${op.componentId}, modified locally; skipped)`)}`;
+      return `  ${pc.yellow("DRIFT   ")} ${op.path} ${pc.dim(`(${op.componentId}, edited locally; skipped)`)}`;
     case "conflict":
-      return `  ${pc.red("CONFLICT")} ${op.path} ${pc.dim(`(${op.componentId}, both local file and preset changed)`)}`;
-    case "install-packages": {
-      const names = [...op.devPackages, ...op.prodPackages].map((p) => p.name);
-      return `  ${pc.blue("INSTALL")}  ${op.packageManager}: ${names.join(", ")}`;
-    }
-    case "mirror-skills":
-      return `  ${pc.blue("MIRROR")}   ${op.canonicalDir} -> ${op.mirrors.join(", ")} (${op.skillNames.length} skills, ${op.strategy})`;
-    case "queue-agent":
-      return `  ${pc.magenta("AGENT")}    ${op.componentId}: queue /${op.skill} (${op.reason})`;
-    case "flag-stale-agent":
-      return `  ${pc.yellow("STALE")}    ${op.componentId}: ${op.commitsBehind} commits since ${op.syncCommit.slice(0, 7)} (run /${op.maintainSkill})`;
-    case "noop":
-      return `  ${pc.dim("NOOP")}     ${op.path}`;
+      return `  ${pc.red("CONFLICT")} ${op.path} ${pc.dim(`(${op.componentId}, edited locally & updated in kanon)`)}`;
     default: {
       const _exhaustive: never = op;
       return _exhaustive;
@@ -137,9 +226,9 @@ export function formatDoctorReport(checks: readonly DoctorCheckResult[]): string
 }
 
 export function formatAutomatedSummary(summary: AutomatedRunSummary): string {
-  const lines: string[] = [pc.bold(`Automated Hybrid phase (runner: ${summary.runner})`)];
+  const lines: string[] = [pc.bold(`Automated skill generation (runner: ${summary.runner})`)];
   if (summary.outcomes.length === 0) {
-    lines.push(pc.green("  All Hybrid tasks already completed and in sync."));
+    lines.push(pc.green("  All repo-specific skills are already completed and in sync."));
     return lines.join("\n");
   }
   for (const outcome of summary.outcomes) {

@@ -514,8 +514,6 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     templatesDir,
   });
 
-  ui.note(formatPlan(plan), opts.dryRun ? "Dry-Run Plan (No Changes Written)" : "Plan");
-
   const hasDeterministicChanges =
     plan.counts.create > 0 ||
     plan.counts.upgrade > 0 ||
@@ -542,6 +540,17 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     (plan.counts.queueAgent > 0 || (syncStaleSkills && plan.counts.staleAgent > 0))
       ? executableRunner
       : undefined;
+
+  ui.note(
+    formatPlan(plan, {
+      ...(agentRunnerToRun !== undefined ? { agentRunner: agentRunnerToRun } : {}),
+      includeStale: syncStaleSkills,
+      skipInstall: opts.skipInstall,
+    }),
+    opts.dryRun
+      ? "Dry-Run Install List (Nothing Will Be Written)"
+      : "Everything That Will Be Installed",
+  );
 
   if (opts.dryRun) {
     ui.outro("Dry run complete. No files were written and no agent was executed.");
