@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ComponentDefinition, MarkerPatchSpec } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   targetUrl: z.string().min(1),
@@ -97,7 +98,7 @@ jobs:
           ],
         },
       ],
-      packages: [{ name: "@antithesishq/bombadil", version: "latest", dev: true }],
+      packages: [presetPackage(ctx.templatesDir, "@antithesishq/bombadil")],
       agentTask: {
         generatorSkill: "create-verification-skill",
         maintainSkill: "maintain-verification-skill",

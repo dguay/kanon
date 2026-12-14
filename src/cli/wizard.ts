@@ -284,7 +284,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     skills = manifest.skills;
   } else {
     const modeChoice = await ui.select<SkillMode>({
-      message: "Commit shared skills (domain-modeling, codebase-design, greenlight) into this repo?",
+      message: "Commit shared skills (domain-modeling, codebase-design) into this repo?",
       initialValue: manifest?.skills.mode ?? "team-vendored",
       options: [
         {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { loadTemplateFile } from "../../core/templates.js";
 import type { ComponentDefinition } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   react: z.boolean(),
@@ -68,9 +69,9 @@ export const strictTypesComponent: ComponentDefinition<StrictTypesOptions> = {
         },
       ],
       packages: [
-        { name: "typescript", version: "^5.8.0", dev: true },
-        { name: "@total-typescript/tsconfig", version: "^1.0.4", dev: true },
-        { name: "@tsconfig/strictest", version: "^2.0.9", dev: true },
+        presetPackage(ctx.templatesDir, "typescript"),
+        presetPackage(ctx.templatesDir, "@total-typescript/tsconfig"),
+        presetPackage(ctx.templatesDir, "@tsconfig/strictest"),
       ],
     };
   },

@@ -5,6 +5,7 @@ import type {
   JsonKeyEdit,
   PackageSpec,
 } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   react: z.boolean(),
@@ -90,17 +91,17 @@ export const testHarnessComponent: ComponentDefinition<TestHarnessOptions> = {
     }
 
     const packages: PackageSpec[] = [
-      { name: "vitest", version: "^3.1.0", dev: true },
-      { name: "@types/node", version: "^22.15.0", dev: true },
+      presetPackage(ctx.templatesDir, "vitest"),
+      presetPackage(ctx.templatesDir, "@types/node"),
     ];
     if (ctx.options.react) {
       packages.push(
-        { name: "@testing-library/react", version: "^16.3.3", dev: true },
-        { name: "jsdom", version: "^26.1.0", dev: true },
+        presetPackage(ctx.templatesDir, "@testing-library/react"),
+        presetPackage(ctx.templatesDir, "jsdom"),
       );
     }
     if (ctx.options.propertyBased) {
-      packages.push({ name: "fast-check", version: "^4.0.0", dev: true });
+      packages.push(presetPackage(ctx.templatesDir, "fast-check"));
     }
     if (ctx.options.mutationTesting) {
       files.push({
@@ -109,8 +110,8 @@ export const testHarnessComponent: ComponentDefinition<TestHarnessOptions> = {
         content: STRYKER_CONFIG,
       });
       packages.push(
-        { name: "@stryker-mutator/core", version: "^8.7.0", dev: true },
-        { name: "@stryker-mutator/vitest-runner", version: "^8.7.0", dev: true },
+        presetPackage(ctx.templatesDir, "@stryker-mutator/core"),
+        presetPackage(ctx.templatesDir, "@stryker-mutator/vitest-runner"),
       );
     }
 

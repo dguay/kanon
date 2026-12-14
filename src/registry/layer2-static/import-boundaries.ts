@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { loadTemplateFile } from "../../core/templates.js";
 import type { ComponentDefinition } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   sourceDir: z.string().min(1),
@@ -75,7 +76,7 @@ module.exports = {
           ],
         },
       ],
-      packages: [{ name: "dependency-cruiser", version: "^16.10.0", dev: true }],
+      packages: [presetPackage(ctx.templatesDir, "dependency-cruiser")],
     };
   },
 };

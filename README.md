@@ -59,14 +59,14 @@ kanon doctor            # Verify Node, package manager, local agent CLIs, and ./
 kanon agent-plan        # Internal bridge command for manual /kanon-bootstrap runs
 ```
 
-## Updating bundled upstream skills (maintainers)
+## Updating bundled upstream skills & preset versions (maintainers)
 
-`kanon` bundles audited, harness-agnostic copies of upstream skills so target repos stay reproducible and offline-safe. Inside this repository:
+`kanon` bundles audited, harness-agnostic copies of upstream skills and pins curated npm preset versions in `src/templates/presets/versions.json` so target repos stay reproducible and offline-safe. Inside this repository:
 
 ```sh
-pnpm run sync-upstream             # Check pinned commit SHAs vs upstream main
-pnpm run sync-upstream -- --write  # Pull upstream, tokenize {{skillsDir}}, update UPSTREAM.json
-git diff src/templates/skills/     # Audit changes before committing
+pnpm run sync-upstream             # Check upstream skill commits AND latest npm preset versions
+pnpm run sync-upstream -- --write  # Pull upstream skills, tokenize {{skillsDir}}, and bump versions.json
+git diff src/templates/            # Audit changes before committing
 ./check.sh
 ```
 
@@ -115,4 +115,4 @@ git diff src/templates/skills/     # Audit changes before committing
 | --- | --- | --- |
 | **`pstack` (Lauren / poteto)** | `correct`, `create-verification-skill`, `maintain-verification-skill`, `create-formal-verification-skill`, `maintain-formal-verification-skill`, `statechart`, `no-prose`, `no-comments` | https://github.com/cursor/plugins/tree/main/pstack/skills |
 | **`mattpocock/skills` (Matt Pocock)** | `domain-modeling`, `codebase-design` | https://github.com/mattpocock/skills |
-| **Kanon built-in** | `kanon-bootstrap`, `create-debug-skill`, `maintain-debug-skill`, `greenlight` | Bundled in `src/templates/skills/` |
+| **Kanon built-in** | `kanon-bootstrap`, `create-debug-skill`, `maintain-debug-skill` | Bundled in `src/templates/skills/` |

@@ -25,6 +25,12 @@ const commitResponseSchema = z.object({
   sha: z.string().min(7),
 });
 
+const npmLatestSchema = z.object({
+  version: z.string().min(1),
+});
+
+const versionsMapSchema = z.record(z.string().min(1), z.string().min(1));
+
 function transformUpstreamSkill(raw: string, repo: string, sha: string, upstreamPath: string): string {
   const tokenized = raw
     .replace(/\r\n/g, "\n")
@@ -54,8 +60,24 @@ async function fetchHeadSha(repo: string, branch: string): Promise<string> {
   return commitResponseSchema.parse(json).sha;
 }
 
-async function main(): Promise<void> {
-  const writeMode = process.argv.includes("--write");
+async function fetchNpmLatest(pkgName: string): Promise<string | undefined> {
+  const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(pkgName)}/latest`, {
+    headers: { Accept: "application/json", "User-Agent": "kanon-sync-upstream" },
+  });
+  if (!res.ok) {
+    return undefined;
+  }
+  const json: unknown = await res.json();
+  const parsed = npmLatestSchema.safeParse(json);
+  return parsed.success ? parsed.data.version : undefined;
+}
+
+function majorOf(range: string): number | undefined {
+  const match = /(\d+)\./.exec(range);
+  return match?.[1] !== undefined ? Number.parseInt(match[1], 10) : undefined;
+}
+
+async function syncSkills(writeMode: boolean): Promise<number> {
   const skillsRoot = resolve("src/templates/skills");
   const upstreamPath = resolve(skillsRoot, "UPSTREAM.json");
   const raw: unknown = JSON.parse(readFileSync(upstreamPath, "utf8"));
@@ -64,6 +86,7 @@ async function main(): Promise<void> {
   const updatedSources: z.infer<typeof sourceSchema>[] = [];
   let updatesAvailable = 0;
 
+  console.log("=== Upstream skill sources ===");
   for (const source of config.sources) {
     const headSha = await fetchHeadSha(source.repo, source.branch);
     const changed = headSha !== source.pinnedCommit;
@@ -80,7 +103,7 @@ async function main(): Promise<void> {
       const rawUrl = `https://raw.githubusercontent.com/${source.repo}/${headSha}/${relUpstream}`;
       const res = await fetch(rawUrl);
       if (!res.ok) {
-        console.error(`  [FAIL] ${skill.name}: HTTP ${res.status} (${rawUrl})`);
+        console.error(`  [FAIL] ${skill.name}: HTTP ${res.status}`);
         continue;
       }
       const upstreamText = await res.text();
@@ -108,20 +131,89 @@ async function main(): Promise<void> {
   }
 
   if (writeMode) {
-    const nextConfig = {
-      sources: updatedSources,
-      lastSyncedAt: new Date().toISOString(),
-    };
-    writeFileSync(upstreamPath, `${JSON.stringify(nextConfig, null, 2)}\n`, "utf8");
+    writeFileSync(
+      upstreamPath,
+      `${JSON.stringify({ sources: updatedSources, lastSyncedAt: new Date().toISOString() }, null, 2)}\n`,
+      "utf8",
+    );
+  }
+
+  return updatesAvailable;
+}
+
+async function syncPresetVersions(writeMode: boolean): Promise<number> {
+  const versionsPath = resolve("src/templates/presets/versions.json");
+  const raw: unknown = JSON.parse(readFileSync(versionsPath, "utf8"));
+  const current = versionsMapSchema.parse(raw);
+
+  const next: Record<string, string> = { ...current };
+  let outdatedCount = 0;
+
+  console.log("\n=== Curated npm preset versions (src/templates/presets/versions.json) ===");
+  const entries = Object.entries(current).sort(([a], [b]) => a.localeCompare(b));
+  const results = await Promise.all(
+    entries.map(async ([name, pinned]) => ({
+      name,
+      pinned,
+      latest: pinned === "latest" ? "latest" : await fetchNpmLatest(name),
+    })),
+  );
+
+  for (const { name, pinned, latest } of results) {
+    if (pinned === "latest") {
+      console.log(`  [PIN]    ${name}: latest (rolling)`);
+      continue;
+    }
+    if (latest === undefined) {
+      console.log(`  [WARN]   ${name}: ${pinned} (npm lookup failed)`);
+      continue;
+    }
+    const desired = `^${latest}`;
+    if (pinned === desired) {
+      console.log(`  [OK]     ${name}: ${pinned}`);
+      continue;
+    }
+    outdatedCount += 1;
+    const pinnedMajor = majorOf(pinned);
+    const latestMajor = majorOf(latest);
+    const bumpKind =
+      pinnedMajor !== undefined && latestMajor !== undefined && latestMajor > pinnedMajor
+        ? "MAJOR"
+        : "MINOR/PATCH";
+
+    if (writeMode) {
+      next[name] = desired;
+      console.log(`  [BUMP]   ${name}: ${pinned} -> ${desired} (${bumpKind})`);
+    } else {
+      console.log(`  [UPDATE] ${name}: ${pinned} -> ${desired} (${bumpKind})`);
+    }
+  }
+
+  if (writeMode && outdatedCount > 0) {
+    const sorted = Object.fromEntries(
+      Object.entries(next).sort(([a], [b]) => a.localeCompare(b)),
+    );
+    writeFileSync(versionsPath, `${JSON.stringify(sorted, null, 2)}\n`, "utf8");
+  }
+
+  return outdatedCount;
+}
+
+async function main(): Promise<void> {
+  const writeMode = process.argv.includes("--write");
+  const skillUpdates = await syncSkills(writeMode);
+  const versionUpdates = await syncPresetVersions(writeMode);
+
+  if (writeMode) {
     console.log(
-      "\nUpdated templates and UPSTREAM.json. Review with `git diff src/templates/skills/`, run `./check.sh`, and commit.",
+      "\nSync complete. Review with `git diff src/templates/`, run `./check.sh`, and commit.",
+    );
+  } else if (skillUpdates > 0 || versionUpdates > 0) {
+    console.log(
+      `\nFound ${skillUpdates} upstream skill update(s) and ${versionUpdates} npm preset update(s). Run \`pnpm run sync-upstream -- --write\` to update and audit.`,
     );
   } else {
-    console.log(
-      updatesAvailable > 0
-        ? `\n${updatesAvailable} upstream source(s) have newer commits. Run \`pnpm run sync-upstream -- --write\` to pull and audit.`
-        : "\nAll pinned upstream commits match upstream HEAD. Pass `-- --write` to force re-sync.",
-    );
+    console.log("\nAll upstream skills and npm preset versions are up to date.");
   }
 }
 

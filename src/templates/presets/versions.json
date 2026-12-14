@@ -1,0 +1,23 @@
+{
+  "@antithesishq/bombadil": "latest",
+  "@ast-grep/cli": "^0.36.0",
+  "@eslint-react/eslint-plugin": "^5.30.9",
+  "@eslint/js": "^10.0.1",
+  "@stryker-mutator/core": "^8.7.0",
+  "@stryker-mutator/vitest-runner": "^8.7.0",
+  "@testing-library/react": "^16.3.3",
+  "@total-typescript/tsconfig": "^1.0.4",
+  "@tsconfig/strictest": "^2.0.9",
+  "@types/node": "^22.15.0",
+  "dependency-cruiser": "^16.10.0",
+  "eslint": "^10.17.0",
+  "eslint-plugin-react-you-might-not-need-an-effect": "^1.4.0",
+  "eslint-plugin-unicorn": "^81.0.2",
+  "fast-check": "^4.0.0",
+  "globals": "^16.0.0",
+  "jsdom": "^26.1.0",
+  "knip": "^5.54.0",
+  "typescript": "^5.8.0",
+  "typescript-eslint": "^8.75.0",
+  "vitest": "^3.1.0"
+}

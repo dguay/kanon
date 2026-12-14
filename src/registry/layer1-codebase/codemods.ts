@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ComponentDefinition } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema: z.ZodType<Record<string, never>> = z.record(z.string(), z.never());
 
@@ -50,7 +51,7 @@ export const codemodsComponent: ComponentDefinition<Record<string, never>> = {
   defaultOptions() {
     return {};
   },
-  planArtifacts() {
+  planArtifacts(ctx) {
     return {
       files: [
         {
@@ -91,7 +92,7 @@ export const codemodsComponent: ComponentDefinition<Record<string, never>> = {
           ],
         },
       ],
-      packages: [{ name: "@ast-grep/cli", version: "^0.36.0", dev: true }],
+      packages: [presetPackage(ctx.templatesDir, "@ast-grep/cli")],
     };
   },
 };

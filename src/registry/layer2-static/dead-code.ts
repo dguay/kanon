@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { loadTemplateFile } from "../../core/templates.js";
 import type { ComponentDefinition } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   entry: z.array(z.string()),
@@ -68,7 +69,7 @@ export const deadCodeComponent: ComponentDefinition<DeadCodeOptions> = {
           ],
         },
       ],
-      packages: [{ name: "knip", version: "^5.54.0", dev: true }],
+      packages: [presetPackage(ctx.templatesDir, "knip")],
     };
   },
 };

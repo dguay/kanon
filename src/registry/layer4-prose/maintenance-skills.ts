@@ -63,7 +63,6 @@ export const maintenanceSkillsComponent: ComponentDefinition<Record<string, neve
     if (ctx.skills.mode === "team-vendored") {
       addSkill("domain-modeling", "skills/vendor/domain-modeling/SKILL.md");
       addSkill("codebase-design", "skills/vendor/codebase-design/SKILL.md");
-      addSkill("greenlight", "skills/vendor/greenlight/SKILL.md");
     }
 
     return {

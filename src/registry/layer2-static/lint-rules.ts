@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { loadTemplateFile } from "../../core/templates.js";
 import type { ComponentDefinition, DesiredFile, PackageSpec } from "../../core/types.js";
+import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
   react: z.boolean(),
@@ -36,11 +37,11 @@ export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
     ];
 
     const packages: PackageSpec[] = [
-      { name: "eslint", version: "^10.17.0", dev: true },
-      { name: "@eslint/js", version: "^10.0.1", dev: true },
-      { name: "typescript-eslint", version: "^8.75.0", dev: true },
-      { name: "eslint-plugin-unicorn", version: "^81.0.2", dev: true },
-      { name: "globals", version: "^16.0.0", dev: true },
+      presetPackage(ctx.templatesDir, "eslint"),
+      presetPackage(ctx.templatesDir, "@eslint/js"),
+      presetPackage(ctx.templatesDir, "typescript-eslint"),
+      presetPackage(ctx.templatesDir, "eslint-plugin-unicorn"),
+      presetPackage(ctx.templatesDir, "globals"),
     ];
 
     let wrapper: string;
@@ -52,8 +53,8 @@ export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
         content: reactPreset,
       });
       packages.push(
-        { name: "@eslint-react/eslint-plugin", version: "^5.30.9", dev: true },
-        { name: "eslint-plugin-react-you-might-not-need-an-effect", version: "^1.4.0", dev: true },
+        presetPackage(ctx.templatesDir, "@eslint-react/eslint-plugin"),
+        presetPackage(ctx.templatesDir, "eslint-plugin-react-you-might-not-need-an-effect"),
       );
 
       const allowListLiteral = JSON.stringify(ctx.options.allowUseEffectPaths);
