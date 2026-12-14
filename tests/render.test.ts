@@ -44,7 +44,7 @@ describe("formatPlan pre-install manifest preview", () => {
     expect(rendered).toContain("eslint.config.mjs");
     expect(rendered).toContain(".kanon.json");
     expect(rendered).toContain(".github/skills/correct -> .agents/skills/correct");
-    expect(rendered).toContain("eslint@^9.25.0");
+    expect(rendered).toContain("eslint@^10.17.0");
     expect(rendered).toContain(".agents/skills/verify-example-repo/SKILL.md");
     expect(rendered).toContain("will run via claude");
   });

@@ -36,7 +36,7 @@ cd /path/to/your-project
 kanon
 ```
 
-To preview everything without writing files or calling an agent CLI:
+To preview every file, path, package, and skill without writing files or calling an agent CLI:
 
 ```sh
 kanon --dry-run
@@ -46,17 +46,28 @@ kanon --dry-run
 
 You do not need to remember separate `init`, `upgrade`, `add`, or `bootstrap` commands.
 
-- **First run (no `.kanon.json`):** Walks through shared skills, Poteto Pyramid components, your local agent CLI (`claude`, `codex`, `opencode`, `copilot`), shows the plan, writes the deterministic layers, generates and validates the repo-specific skills, and runs `./check.sh`.
+- **First run (no `.kanon.json`):** Walks through shared skills, Poteto Pyramid components, your local agent CLI (`claude`, `codex`, `opencode`, `copilot`), shows every file and destination path before writing, writes the deterministic layers, generates and validates repo-specific skills, and runs `./check.sh`.
 - **Returning repo (`.kanon.json` exists):** Reads your existing setup, reports outdated managed presets, pending or outdated skills, and uninstalled components, then lets you update presets and sync skills, add more components, or change settings. Already up-to-date items are skipped automatically.
 
 ## Helper commands
 
 ```sh
 kanon                   # Main adaptive wizard (setup, update, add components, sync skills)
-kanon --dry-run         # Preview the wizard and plan without changing anything
+kanon --dry-run         # Preview every item and destination path without changing anything
 kanon status            # Read-only Pyramid scorecard and git drift check
 kanon doctor            # Verify Node, package manager, local agent CLIs, and ./check.sh
 kanon agent-plan        # Internal bridge command for manual /kanon-bootstrap runs
+```
+
+## Updating bundled upstream skills (maintainers)
+
+`kanon` bundles audited, harness-agnostic copies of upstream skills so target repos stay reproducible and offline-safe. Inside this repository:
+
+```sh
+pnpm run sync-upstream             # Check pinned commit SHAs vs upstream main
+pnpm run sync-upstream -- --write  # Pull upstream, tokenize {{skillsDir}}, update UPSTREAM.json
+git diff src/templates/skills/     # Audit changes before committing
+./check.sh
 ```
 
 ## Components (Poteto Pyramid order)
@@ -72,3 +83,36 @@ kanon agent-plan        # Internal bridge command for manual /kanon-bootstrap ru
 - **`managed`** (`.kanon/*.base.*`, upkeep skills): auto-upgraded on re-run when unmodified; conflicts prompt you (`keep`, `backup-overwrite`, or `overwrite`) instead of silently clobbering edits.
 - **`merged`** (`package.json`, `AGENTS.md`, `.gitignore`, PR template, CI workflow): structured JSON key edits or `kanon:begin` / `kanon:end` marker blocks.
 - **`scaffold-once`** (`eslint.config.mjs`, `GLOSSARY.md`, `verify-<app>`, `debug-<app>`, `verification/bombadil/spec.ts`): owned by your repo after creation; repo-specific skills track git drift via `syncCommit`.
+
+## Dependencies & curated references
+
+### `kanon` CLI runtime & build dependencies
+
+| Package | Role | Reference |
+| --- | --- | --- |
+| `@clack/prompts` | Interactive terminal wizard prompts | https://github.com/bombshell-dev/clack |
+| `zod` | Runtime schema validation for `.kanon.json` and component options | https://github.com/colinhacks/zod |
+| `jsonc-parser` | Format- and comment-preserving JSON patching (`package.json`, configs) | https://github.com/microsoft/node-jsonc-parser |
+| `picocolors` | Lightweight terminal ANSI styling | https://github.com/alexeyraspopov/picocolors |
+| `tsup` | ESM CLI bundling and `prepare` build hook for `npx github:...` | https://github.com/egoist/tsup |
+
+### Curated community presets installed into target repositories
+
+| Component | Packages / Curated References | Source |
+| --- | --- | --- |
+| **`strict-types`** | `@total-typescript/tsconfig` (Matt Pocock), `@tsconfig/strictest` (`tsconfig/bases`), `typescript` | https://github.com/total-typescript/tsconfig, https://github.com/tsconfig/bases |
+| **`lint-rules`** | `eslint` (v10 flat config), `@eslint/js`, `typescript-eslint` (`strictTypeChecked`), `eslint-plugin-unicorn` (`unopinionated`, Sindre Sorhus), `globals`, plus React: `@eslint-react/eslint-plugin` (`recommended-type-checked`) and `eslint-plugin-react-you-might-not-need-an-effect` (`strict`) | https://typescript-eslint.io, https://github.com/sindresorhus/eslint-plugin-unicorn, https://eslint-react.xyz, https://github.com/NickvanDyke/eslint-plugin-react-you-might-not-need-an-effect |
+| **`import-boundaries`** | `dependency-cruiser` (standard recommended ruleset: `no-circular`, `no-orphans`, `not-to-unresolvable`, `not-to-dev-dep`, `no-duplicate-dep-types`, prod/test isolation) | https://github.com/sverweij/dependency-cruiser |
+| **`dead-code`** | `knip` (unused files, exports, and dependencies with built-in framework plugins) | https://github.com/webpro-nl/knip |
+| **`codemods`** | `@ast-grep/cli` (curated starter rules from the official TypeScript catalog) | https://github.com/ast-grep/ast-grep |
+| **`test-harness`** | `vitest`, `@types/node`, React `@testing-library/react` + `jsdom`, optional `fast-check` (property-based testing), optional `@stryker-mutator/core` + `@stryker-mutator/vitest-runner` (mutation testing) | https://vitest.dev, https://testing-library.com, https://fast-check.dev, https://stryker-mutator.io |
+| **`ui-fuzzing-bombadil`** | `@antithesishq/bombadil` (Antithesis UI property-based testing & fuzzing) | https://github.com/antithesishq/bombadil |
+| **`check-gate`** | Local `./check.sh` canonical gate + optional GitHub Actions (`actions/checkout@v4`, `actions/setup-node@v4`, `pnpm/action-setup@v4`) | https://github.com/actions |
+
+### Upstream skill sources (pinned in `src/templates/skills/UPSTREAM.json`)
+
+| Source | Skills | Repository |
+| --- | --- | --- |
+| **`pstack` (Lauren / poteto)** | `correct`, `create-verification-skill`, `maintain-verification-skill`, `create-formal-verification-skill`, `maintain-formal-verification-skill`, `statechart`, `no-prose`, `no-comments` | https://github.com/cursor/plugins/tree/main/pstack/skills |
+| **`mattpocock/skills` (Matt Pocock)** | `domain-modeling`, `codebase-design` | https://github.com/mattpocock/skills |
+| **Kanon built-in** | `kanon-bootstrap`, `create-debug-skill`, `maintain-debug-skill`, `greenlight` | Bundled in `src/templates/skills/` |

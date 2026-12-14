@@ -62,14 +62,14 @@ export const checkGateComponent: ComponentDefinition<CheckGateOptions> = {
   id: "check-gate",
   layer: 2,
   mode: "cli",
-  summary: "Canonical local and CI check.sh gate running installed layers in fail-fast order",
+  summary: "Canonical local ./check.sh gate running installed layers in fail-fast order (optional CI workflow)",
   stacks: ["typescript"],
   defaultSelected: true,
   templateVersion: 1,
   optionsSchema,
   defaultOptions() {
     return {
-      includeCiWorkflow: true,
+      includeCiWorkflow: false,
       nodeVersion: "22",
     };
   },

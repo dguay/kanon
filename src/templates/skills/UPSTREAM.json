@@ -3,16 +3,29 @@
     {
       "name": "pstack",
       "repo": "cursor/plugins",
+      "branch": "main",
+      "pinnedCommit": "4501e28d1c34b53c9feb6f7490637feef4e6b46a",
       "basePath": "pstack/skills",
       "skills": [
-        "correct",
-        "create-verification-skill",
-        "maintain-verification-skill",
-        "create-formal-verification-skill",
-        "maintain-formal-verification-skill",
-        "statechart",
-        "no-prose",
-        "no-comments"
+        { "name": "correct", "target": "correct/SKILL.md" },
+        { "name": "create-verification-skill", "target": "create-verification-skill/SKILL.md" },
+        { "name": "maintain-verification-skill", "target": "maintain-verification-skill/SKILL.md" },
+        { "name": "create-formal-verification-skill", "target": "create-formal-verification-skill/SKILL.md" },
+        { "name": "maintain-formal-verification-skill", "target": "maintain-formal-verification-skill/SKILL.md" },
+        { "name": "statechart", "target": "statechart/SKILL.md" },
+        { "name": "no-prose", "target": "no-prose/SKILL.md" },
+        { "name": "no-comments", "target": "no-comments/SKILL.md" }
+      ]
+    },
+    {
+      "name": "mattpocock-skills",
+      "repo": "mattpocock/skills",
+      "branch": "main",
+      "pinnedCommit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "basePath": "skills/engineering",
+      "skills": [
+        { "name": "domain-modeling", "target": "vendor/domain-modeling/SKILL.md" },
+        { "name": "codebase-design", "target": "vendor/codebase-design/SKILL.md" }
       ]
     }
   ]

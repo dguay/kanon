@@ -14,10 +14,10 @@ export const importBoundariesComponent: ComponentDefinition<ImportBoundariesOpti
   id: "import-boundaries",
   layer: 2,
   mode: "cli",
-  summary: "Managed dependency-cruiser base rules plus repo layer-boundary matrix",
+  summary: "dependency-cruiser standard recommended ruleset plus repo layer-boundary matrix",
   stacks: ["typescript"],
   defaultSelected: true,
-  templateVersion: 1,
+  templateVersion: 2,
   optionsSchema,
   defaultOptions() {
     return {

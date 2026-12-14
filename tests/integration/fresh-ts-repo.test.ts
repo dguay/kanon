@@ -105,7 +105,8 @@ describe("fresh TypeScript/React repository end-to-end", () => {
     expect(existsSync(join(repo, ".github/pull_request_template.md"))).toBe(true);
 
     const eslintWrapper = readFileSync(join(repo, "eslint.config.mjs"), "utf8");
-    expect(eslintWrapper).toContain("react: true");
+    expect(eslintWrapper).toContain("createKanonReactEslintConfig");
+    expect(existsSync(join(repo, ".kanon/eslint.react.mjs"))).toBe(true);
 
     const mirroredCorrect = join(repo, ".github/skills/correct");
     expect(lstatSync(mirroredCorrect).isSymbolicLink()).toBe(true);

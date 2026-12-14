@@ -21,6 +21,7 @@
     "dead-code": "knip",
     "test": "vitest run",
     "test:watch": "vitest",
+    "sync-upstream": "node --experimental-strip-types scripts/sync-upstream.ts",
     "check": "./check.sh"
   },
   "dependencies": {

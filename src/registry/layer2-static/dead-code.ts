@@ -27,7 +27,7 @@ export const deadCodeComponent: ComponentDefinition<DeadCodeOptions> = {
     const isReact = ctx.facts.frameworks.includes("react");
     const projectGlobs = [
       "src/**/*.ts",
-      ...(isReact ? ["src/**/*.tsx"] : []),
+      ...(isReact ? ["src/**/*.tsx", "tests/**/*.tsx"] : []),
       "tests/**/*.ts",
       ".kanon/*.mjs",
       ".kanon/*.cjs",

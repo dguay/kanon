@@ -12,7 +12,7 @@ export const strictTypesComponent: ComponentDefinition<StrictTypesOptions> = {
   id: "strict-types",
   layer: 1,
   mode: "cli",
-  summary: "Managed strict TypeScript compiler preset extended by root tsconfig.json",
+  summary: "Strict TypeScript preset extending @total-typescript/tsconfig and @tsconfig/strictest",
   stacks: ["typescript"],
   defaultSelected: true,
   templateVersion: 1,
@@ -23,15 +23,20 @@ export const strictTypesComponent: ComponentDefinition<StrictTypesOptions> = {
     };
   },
   planArtifacts(ctx) {
-    const basePreset = loadTemplateFile(ctx.templatesDir, "presets/ts/tsconfig.base.json");
+    const basePreset = loadTemplateFile(ctx.templatesDir, "presets/ts/tsconfig.base.json", {
+      domProfile: ctx.options.react ? "dom" : "no-dom",
+    });
     const rootTsconfig = `${JSON.stringify(
       {
         extends: "./.kanon/tsconfig.base.json",
         compilerOptions: {
-          lib: ctx.options.react ? ["ES2023", "DOM", "DOM.Iterable"] : ["ES2023"],
           ...(ctx.options.react ? { jsx: "react-jsx" } : {}),
         },
-        include: ["src/**/*.ts", ...(ctx.options.react ? ["src/**/*.tsx"] : []), "tests/**/*.ts"],
+        include: [
+          "src/**/*.ts",
+          ...(ctx.options.react ? ["src/**/*.tsx", "tests/**/*.tsx"] : []),
+          "tests/**/*.ts",
+        ],
       },
       null,
       2,
@@ -62,7 +67,11 @@ export const strictTypesComponent: ComponentDefinition<StrictTypesOptions> = {
           ],
         },
       ],
-      packages: [{ name: "typescript", version: "^5.8.0", dev: true }],
+      packages: [
+        { name: "typescript", version: "^5.8.0", dev: true },
+        { name: "@total-typescript/tsconfig", version: "^1.0.4", dev: true },
+        { name: "@tsconfig/strictest", version: "^2.0.9", dev: true },
+      ],
     };
   },
 };

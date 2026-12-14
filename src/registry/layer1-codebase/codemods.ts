@@ -8,7 +8,7 @@ ruleDirs:
   - codemods
 `;
 
-const STARTER_RULE = `id: no-shipped-console-log
+const RULE_NO_CONSOLE_LOG = `id: no-shipped-console-log
 language: typescript
 severity: warning
 message: Remove console.log or route diagnostics through the repository structured logger.
@@ -16,14 +16,36 @@ rule:
   pattern: console.log($$$ARGS)
 `;
 
+const RULE_NO_AWAIT_IN_LOOP = `id: no-await-in-loop
+language: typescript
+severity: warning
+message: Avoid sequential await inside loops unless ordering is required; consider Promise.all.
+rule:
+  pattern: await $EXPR
+  inside:
+    stopBy: end
+    any:
+      - kind: for_statement
+      - kind: for_in_statement
+      - kind: while_statement
+`;
+
+const RULE_NO_NON_NULL_ASSERTION = `id: no-non-null-assertion
+language: typescript
+severity: warning
+message: Avoid non-null assertions (!); narrow the value explicitly or validate at the boundary.
+rule:
+  kind: non_null_expression
+`;
+
 export const codemodsComponent: ComponentDefinition<Record<string, never>> = {
   id: "codemods",
   layer: 1,
   mode: "cli",
-  summary: "AST codemod runner (ast-grep) and starter rule folder for structural migrations",
+  summary: "ast-grep AST codemod runner with curated starter rules from the official TypeScript catalog",
   stacks: ["typescript", "python"],
   defaultSelected: false,
-  templateVersion: 1,
+  templateVersion: 2,
   optionsSchema,
   defaultOptions() {
     return {};
@@ -44,7 +66,17 @@ export const codemodsComponent: ComponentDefinition<Record<string, never>> = {
         {
           path: "codemods/no-shipped-console-log.yml",
           ownership: "scaffold-once",
-          content: STARTER_RULE,
+          content: RULE_NO_CONSOLE_LOG,
+        },
+        {
+          path: "codemods/no-await-in-loop.yml",
+          ownership: "scaffold-once",
+          content: RULE_NO_AWAIT_IN_LOOP,
+        },
+        {
+          path: "codemods/no-non-null-assertion.yml",
+          ownership: "scaffold-once",
+          content: RULE_NO_NON_NULL_ASSERTION,
         },
       ],
       jsonPatches: [
