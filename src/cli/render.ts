@@ -1,4 +1,6 @@
 import pc from "picocolors";
+import type { AgentPlanPayload } from "../core/agent-bridge.js";
+import type { AutomatedRunSummary } from "../core/agent-runner.js";
 import {
   PYRAMID_LAYER_NAMES,
   type ComponentDefinition,
@@ -7,7 +9,6 @@ import {
   type PyramidLayer,
   type ReconciliationPlan,
 } from "../core/types.js";
-import type { AgentPlanPayload } from "../core/agent-bridge.js";
 
 export function formatPlan(plan: ReconciliationPlan): string {
   const lines: string[] = [];
@@ -78,8 +79,9 @@ export function formatStatus(
   agentPlan: AgentPlanPayload,
 ): string {
   const lines: string[] = [];
+  const runnerNote = manifest.agent !== undefined ? `, agent: ${manifest.agent.runner}` : "";
   lines.push(
-    `${pc.bold("Kanon status")} (v${manifest.kanonVersion}, stack: ${manifest.stack.languages.join(", ")}, skills: ${manifest.skills.canonicalDir} [${manifest.skills.mode}])`,
+    `${pc.bold("Kanon status")} (v${manifest.kanonVersion}, stack: ${manifest.stack.languages.join(", ")}, skills: ${manifest.skills.canonicalDir} [${manifest.skills.mode}]${runnerNote})`,
   );
 
   const layers: readonly PyramidLayer[] = [1, 2, 3, 4, 5];
@@ -98,7 +100,7 @@ export function formatStatus(
 
       let badge = pc.green("installed");
       if (pending !== undefined) {
-        badge = pc.magenta(`pending /kanon-bootstrap (/${pending.skill})`);
+        badge = pc.magenta(`pending bootstrap (/${pending.skill})`);
       } else if (stale !== undefined) {
         badge = pc.yellow(
           `stale (${stale.commitsBehind ?? 0} commits since ${(stale.syncCommit ?? "").slice(0, 7)}, run /${stale.skill})`,
@@ -130,6 +132,28 @@ export function formatDoctorReport(checks: readonly DoctorCheckResult[]): string
           ? pc.yellow("WARN")
           : pc.red("FAIL");
     lines.push(`  ${tag}  ${check.name}: ${check.detail}`);
+  }
+  return lines.join("\n");
+}
+
+export function formatAutomatedSummary(summary: AutomatedRunSummary): string {
+  const lines: string[] = [pc.bold(`Automated Hybrid phase (runner: ${summary.runner})`)];
+  if (summary.outcomes.length === 0) {
+    lines.push(pc.green("  All Hybrid tasks already completed and in sync."));
+    return lines.join("\n");
+  }
+  for (const outcome of summary.outcomes) {
+    if (outcome.status === "completed") {
+      const sha = outcome.syncCommit !== undefined ? ` (${outcome.syncCommit.slice(0, 7)})` : "";
+      lines.push(
+        `  ${pc.green("DONE")}  ${outcome.componentId} via /${outcome.skill}${sha}` +
+          (outcome.attempts > 1 ? pc.dim(` [attempt ${outcome.attempts}]`) : ""),
+      );
+    } else {
+      lines.push(
+        `  ${pc.red("FAIL")}  ${outcome.componentId} via /${outcome.skill}: ${outcome.errors.join("; ")}`,
+      );
+    }
   }
   return lines.join("\n");
 }

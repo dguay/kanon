@@ -33,7 +33,7 @@ describe("upgrading old repos and adding new components", () => {
     const repo = createLegacyRepo();
 
     // Initialize default subset non-interactively
-    const initCode = await runCli(["wizard", "--cwd", repo, "--yes", "--skip-install"]);
+    const initCode = await runCli(["wizard", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
     expect(initCode).toBe(0);
 
     // Add repo-specific override to scaffold-once eslint.config.mjs
@@ -72,7 +72,7 @@ describe("upgrading old repos and adding new components", () => {
     expect(await runCli(["plan", "--cwd", repo])).toBe(2);
 
     // Upgrade must cleanly replace .kanon/eslint.base.mjs while preserving eslint.config.mjs overrides
-    const upgradeCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install"]);
+    const upgradeCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
     expect(upgradeCode).toBe(0);
 
     const upgradedBase = readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8");
@@ -100,19 +100,19 @@ describe("upgrading old repos and adding new components", () => {
       },
     });
 
-    const conflictCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install"]);
+    const conflictCode = await runCli(["upgrade", "--cwd", repo, "--yes", "--skip-install", "--no-agent"]);
     expect(conflictCode).toBe(3);
     expect(readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8")).toBe(localHack);
 
     // Force overwrite resolves conflict cleanly
-    expect(await runCli(["upgrade", "--cwd", repo, "--yes", "--force", "--skip-install"])).toBe(0);
+    expect(await runCli(["upgrade", "--cwd", repo, "--yes", "--force", "--skip-install", "--no-agent"])).toBe(0);
     expect(readFileSync(join(repo, ".kanon/eslint.base.mjs"), "utf8")).toContain(
       "createKanonEslintConfig",
     );
 
     // Adding a never-installed component (codemods) works without disturbing existing components
     expect(existsSync(join(repo, "sgconfig.yml"))).toBe(false);
-    expect(await runCli(["add", "codemods", "--cwd", repo, "--yes", "--skip-install"])).toBe(0);
+    expect(await runCli(["add", "codemods", "--cwd", repo, "--yes", "--skip-install", "--no-agent"])).toBe(0);
     expect(existsSync(join(repo, "sgconfig.yml"))).toBe(true);
     expect(readFileSync(join(repo, "eslint.config.mjs"), "utf8")).toContain("REPO OVERRIDE");
   });

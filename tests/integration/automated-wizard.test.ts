@@ -1,0 +1,177 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../../src/cli/index.js";
+import { buildAgentPlan } from "../../src/core/agent-bridge.js";
+import { buildAgentCommand, type AgentSpawnSpec } from "../../src/core/agent-runner.js";
+import { loadManifest } from "../../src/core/manifest.js";
+
+const tempDirs: string[] = [];
+
+function createGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "kanon-auto-"));
+  tempDirs.push(dir);
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@kanon.local"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Kanon Auto"], { cwd: dir, stdio: "ignore" });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "auto-app" }, null, 2));
+  writeFileSync(join(dir, "src/index.ts"), "export const run = (): string => 'ok';\n");
+  execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("automated wizard CLI orchestration", () => {
+  it("builds verified headless commands for claude, codex, opencode, and copilot", () => {
+    const claude = buildAgentCommand("claude", "do task", "/repo", "claude-opus-5-5");
+    expect(claude.command).toBe("claude");
+    expect(claude.args).toContain("--permission-mode");
+    expect(claude.args).toContain("auto");
+    expect(claude.args).toContain("--model");
+
+    const codex = buildAgentCommand("codex", "do task", "/repo");
+    expect(codex.command).toBe("codex");
+    expect(codex.args).toContain("exec");
+    expect(codex.args).toContain("--sandbox");
+    expect(codex.args).toContain("workspace-write");
+    expect(codex.args).toContain("--approve-for-me");
+
+    const opencode = buildAgentCommand("opencode", "do task", "/repo");
+    expect(opencode.command).toBe("opencode");
+    expect(opencode.args[0]).toBe("run");
+
+    const copilot = buildAgentCommand("copilot", "do task", "/repo");
+    expect(copilot.command).toBe("copilot");
+    expect(copilot.args).toEqual(["-p", "do task"]);
+  });
+
+  it("runs deterministic + Hybrid tasks end-to-end, retries on unreplaced stubs, checkpoints per task, and syncs stale artifacts", async () => {
+    const repo = createGitRepo();
+    const seenPrompts: string[] = [];
+    let verifyAttempt = 0;
+
+    const fakeSpawner = (spec: AgentSpawnSpec) => {
+      seenPrompts.push(spec.prompt);
+
+      if (spec.prompt.includes("- Component: domain-model")) {
+        writeFileSync(
+          join(repo, "GLOSSARY.md"),
+          "# Glossary\n\n## Run\n\nOne execution of the auto-app command line entrypoint.\n",
+        );
+        return Promise.resolve({ exitCode: 0 });
+      }
+
+      if (spec.prompt.includes("- Component: runtime-verification")) {
+        verifyAttempt += 1;
+        if (verifyAttempt === 1) {
+          // Simulate an agent forgetting to replace the stub on attempt 1 -> validator MUST reject & retry!
+          return Promise.resolve({ exitCode: 0 });
+        }
+        // Attempt 2 must include exact deterministic validation error feedback
+        expect(spec.prompt).toContain("Previous Attempt Failed Deterministic Validation");
+        expect(spec.prompt).toContain("Pending /kanon-bootstrap");
+        writeFileSync(
+          join(repo, ".agents/skills/verify-auto-app/SKILL.md"),
+          `---
+name: verify-auto-app
+description: Launch and verify auto-app end-to-end.
+---
+
+# verify-auto-app
+
+## Launch
+Run node dist/index.js.
+`,
+        );
+        writeFileSync(
+          join(repo, ".agents/skills/verify-auto-app/features/README.md"),
+          "# Feature Map\n\n- `core.md`: Primary CLI execution path verified end to end.\n",
+        );
+        return Promise.resolve({ exitCode: 0 });
+      }
+
+      if (spec.prompt.includes("- Component: debug-skill")) {
+        writeFileSync(
+          join(repo, ".agents/skills/debug-auto-app/SKILL.md"),
+          `---
+name: debug-auto-app
+description: Inspect auto-app logs and state deterministically.
+---
+
+# debug-auto-app
+
+## Triage
+Check env vars and inspect structured logs cleanly.
+`,
+        );
+        return Promise.resolve({ exitCode: 0 });
+      }
+
+      return Promise.resolve({ exitCode: 1, errorMessage: "unexpected component" });
+    };
+
+    // Single automated wizard run completes deterministic + all 3 Hybrid components
+    const code = await runCli(
+      ["wizard", "--cwd", repo, "--yes", "--skip-install", "--agent", "claude"],
+      { spawnAgent: fakeSpawner },
+    );
+    expect(code).toBe(0);
+    expect(verifyAttempt).toBe(2);
+
+    const manifest = loadManifest(repo)!;
+    expect(manifest.agent?.runner).toBe("claude");
+
+    const planAfter = buildAgentPlan(repo, manifest);
+    expect(planAfter.pending).toEqual([]);
+    expect(planAfter.completed).toEqual([
+      "domain-model",
+      "runtime-verification",
+      "debug-skill",
+    ]);
+
+    // Re-running wizard is a 100% no-op (zero agent invocations!)
+    const promptsBeforeRerun = seenPrompts.length;
+    const rerunCode = await runCli(
+      ["wizard", "--cwd", repo, "--yes", "--skip-install"],
+      { spawnAgent: fakeSpawner },
+    );
+    expect(rerunCode).toBe(0);
+    expect(seenPrompts.length).toBe(promptsBeforeRerun);
+
+    // Commit a source change -> triggers staleness -> `kanon bootstrap --include-stale` syncs automatically
+    writeFileSync(join(repo, "src/index.ts"), "export const run = (): string => 'v2';\n");
+    execFileSync("git", ["add", "src/index.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "change src"], { cwd: repo, stdio: "ignore" });
+
+    let staleSyncCalls = 0;
+    const syncCode = await runCli(
+      ["bootstrap", "--cwd", repo, "--include-stale", "--only", "runtime-verification"],
+      {
+        spawnAgent: (spec) => {
+          staleSyncCalls += 1;
+          expect(spec.prompt).toContain("maintenance sync");
+          expect(spec.prompt).toContain("maintain-verification-skill");
+          return Promise.resolve({ exitCode: 0 });
+        },
+      },
+    );
+    expect(syncCode).toBe(0);
+    expect(staleSyncCalls).toBe(1);
+
+    const afterSync = buildAgentPlan(repo, loadManifest(repo)!);
+    expect(afterSync.stale.some((t) => t.componentId === "runtime-verification")).toBe(false);
+    expect(readFileSync(join(repo, ".agents/skills/verify-auto-app/SKILL.md"), "utf8")).toContain(
+      "name: verify-auto-app",
+    );
+  });
+});

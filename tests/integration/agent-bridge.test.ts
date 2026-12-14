@@ -46,6 +46,7 @@ describe("CLI-to-Agent bridge and syncCommit drift tracking", () => {
         repo,
         "--yes",
         "--skip-install",
+        "--no-agent",
       ]),
     ).toBe(0);
 

@@ -1,5 +1,16 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
+import {
+  detectAgentRunners,
+  isExecutableAgentRunner,
+  pickDefaultAgentRunner,
+  runAutomatedAgentTasks,
+  type AgentRunOutput,
+  type AgentSpawnSpec,
+} from "../core/agent-runner.js";
 import { applyPlan } from "../core/applier.js";
 import { inspectRepo } from "../core/inspector.js";
 import { loadManifest } from "../core/manifest.js";
@@ -7,6 +18,8 @@ import { computePlan } from "../core/planner.js";
 import { resolveTemplatesDir } from "../core/templates.js";
 import {
   PYRAMID_LAYER_NAMES,
+  type AgentRunnerConfig,
+  type AgentRunnerId,
   type ComponentId,
   type ConflictResolution,
   type MirrorStrategy,
@@ -16,14 +29,20 @@ import {
 } from "../core/types.js";
 import { COMPONENT_REGISTRY, getComponentsForFacts } from "../registry/index.js";
 import { getStackAdapter } from "../stacks/index.js";
-import { formatPlan } from "./render.js";
+import { formatAutomatedSummary, formatPlan } from "./render.js";
 
 interface WizardOptions {
   readonly cwd: string;
   readonly reconfigure: boolean;
   readonly skipInstall: boolean;
+  readonly skipCheck: boolean;
+  readonly noAgent: boolean;
+  readonly includeStale: boolean;
   readonly yes: boolean;
   readonly forceConflicts: boolean;
+  readonly agentOverride?: AgentRunnerId;
+  readonly modelOverride?: string;
+  readonly spawnAgent?: (spec: AgentSpawnSpec) => Promise<AgentRunOutput>;
 }
 
 function abortIfCancelled<T>(value: T | symbol): T {
@@ -39,6 +58,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   const manifest = loadManifest(facts.rootDir);
   const templatesDir = resolveTemplatesDir();
   const available = getComponentsForFacts(facts);
+  const detectedRunners = detectAgentRunners();
 
   p.intro(
     manifest === undefined
@@ -60,7 +80,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   } else {
     const modeChoice = abortIfCancelled(
       await p.select<SkillMode>({
-        message: "How should generic methodology skills (domain-modeling, codebase-design, greenlight) be managed?",
+        message:
+          "How should generic methodology skills (domain-modeling, codebase-design, greenlight) be managed?",
         initialValue: manifest?.skills.mode ?? "team-vendored",
         options: [
           {
@@ -79,7 +100,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
 
     const mirrorsChoice = abortIfCancelled(
       await p.multiselect<SkillMirrorTarget>({
-        message: "Mirror canonical .agents/skills/ into extra tool directories? (Space to toggle, Enter to skip)",
+        message:
+          "Mirror canonical .agents/skills/ into extra tool directories? (Space to toggle, Enter to skip)",
         required: false,
         initialValues: [...(manifest?.skills.mirrors ?? [])],
         options: [
@@ -117,7 +139,6 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     available.filter((d) => manifest?.components[d.id] !== undefined).map((d) => d.id),
   );
 
-  // Pre-compute baseline plan for already-installed components so picker can show upgrade/stale hints.
   const baselinePlan =
     manifest !== undefined
       ? computePlan({
@@ -145,7 +166,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
 
     const picked = abortIfCancelled(
       await p.multiselect<ComponentId>({
-        message: "Select components to install or reconcile (ordered top-down along the Poteto Pyramid)",
+        message:
+          "Select components to install or reconcile (ordered top-down along the Poteto Pyramid)",
         initialValues,
         options: available.map((def) => {
           const isInstalled = installedIds.has(def.id);
@@ -182,7 +204,63 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     selectedComponents = [...picked];
   }
 
-  // 3. Collect minimal repo-specific options for newly selected components (or when --reconfigure)
+  // 3. Automated agent runner configuration (for Hybrid components)
+  const hasHybridSelected = selectedComponents.some(
+    (id) => available.find((d) => d.id === id)?.mode === "hybrid",
+  );
+
+  let agentConfig: AgentRunnerConfig | undefined = manifest?.agent;
+  if (opts.noAgent) {
+    agentConfig = { runner: "manual" };
+  } else if (opts.agentOverride !== undefined) {
+    agentConfig = {
+      runner: opts.agentOverride,
+      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+    };
+  } else if (hasHybridSelected && (manifest?.agent === undefined || opts.reconfigure)) {
+    const defaultRunner = manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners);
+    if (opts.yes) {
+      agentConfig = {
+        runner: defaultRunner,
+        ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+      };
+    } else {
+      const availableOptions = detectedRunners
+        .filter((r) => r.available)
+        .map((r) => ({
+          value: r.id,
+          label: `${r.id} (${r.version ?? "installed"})`,
+          hint: "Run Hybrid setup automatically inside this wizard",
+        }));
+
+      const chosenRunner = abortIfCancelled(
+        await p.select<AgentRunnerId>({
+          message: "Select agent CLI to automatically run Hybrid components (verify-<app>, debug-<app>, domain-model)",
+          initialValue: defaultRunner,
+          options: [
+            ...availableOptions,
+            {
+              value: "manual",
+              label: "Manual (/kanon-bootstrap later)",
+              hint: "Queue tasks in .kanon.json without invoking an agent CLI now",
+            },
+          ],
+        }),
+      );
+
+      agentConfig = {
+        runner: chosenRunner,
+        ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+      };
+    }
+  } else if (agentConfig !== undefined && opts.modelOverride !== undefined) {
+    agentConfig = {
+      ...agentConfig,
+      model: opts.modelOverride,
+    };
+  }
+
+  // 4. Collect minimal repo-specific options for newly selected components (or when --reconfigure)
   const optionsByComponent = new Map<ComponentId, Record<string, unknown>>();
   if (!opts.yes) {
     const needsConfig = (id: ComponentId): boolean =>
@@ -268,20 +346,21 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     }
   }
 
-  // 4. Plan preview
+  // 5. Plan preview
   const plan = computePlan({
     facts,
     manifest,
     selectedComponents,
     optionsByComponent,
     skills,
+    ...(agentConfig !== undefined ? { agent: agentConfig } : {}),
     registry: COMPONENT_REGISTRY,
     templatesDir,
   });
 
   p.note(formatPlan(plan), "Reconciliation Plan");
 
-  const hasChanges =
+  const hasDeterministicChanges =
     plan.counts.create > 0 ||
     plan.counts.upgrade > 0 ||
     plan.counts.patch > 0 ||
@@ -289,7 +368,31 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     plan.operations.some((op) => op.kind === "install-packages" || op.kind === "mirror-skills") ||
     manifest === undefined;
 
-  if (!hasChanges) {
+  const shouldSyncStale =
+    opts.includeStale ||
+    (!opts.yes &&
+      plan.counts.staleAgent > 0 &&
+      agentConfig !== undefined &&
+      isExecutableAgentRunner(agentConfig.runner) &&
+      abortIfCancelled(
+        await p.confirm({
+          message: `Sync ${plan.counts.staleAgent} stale Hybrid artifact(s) automatically with ${agentConfig.runner}?`,
+          initialValue: true,
+        }),
+      ));
+
+  const executableRunner =
+    !opts.noAgent && agentConfig !== undefined && isExecutableAgentRunner(agentConfig.runner)
+      ? agentConfig.runner
+      : undefined;
+
+  const agentRunnerToRun =
+    executableRunner !== undefined &&
+    (plan.counts.queueAgent > 0 || (shouldSyncStale && plan.counts.staleAgent > 0))
+      ? executableRunner
+      : undefined;
+
+  if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
     p.outro("Repository is already in sync with kanon.");
     return 0;
   }
@@ -297,7 +400,10 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   if (!opts.yes) {
     const proceed = abortIfCancelled(
       await p.confirm({
-        message: "Apply this plan?",
+        message:
+          agentRunnerToRun !== undefined
+            ? `Apply deterministic layers and run ${agentRunnerToRun} for Hybrid tasks?`
+            : "Apply this plan?",
         initialValue: true,
       }),
     );
@@ -307,50 +413,106 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     }
   }
 
-  // 5. Apply deterministically with interactive conflict prompts when needed
-  const primaryStack = facts.stacks[0] ?? "typescript";
-  const stackAdapter = getStackAdapter(primaryStack);
-  const result = await applyPlan(plan, {
-    skipInstall: opts.skipInstall,
-    forceConflicts: opts.forceConflicts,
-    ...(stackAdapter !== undefined ? { stackAdapter } : {}),
-    resolveConflict: async (op) => {
-      if (opts.yes) {
-        return "skip";
-      }
-      const decision = abortIfCancelled(
-        await p.select<ConflictResolution>({
-          message: `Conflict on managed file ${op.path} (edited locally and updated in kanon):`,
-          initialValue: "keep",
-          options: [
-            { value: "keep", label: "Keep local file (skip update)" },
-            { value: "backup-overwrite", label: "Backup local (.kanon.bak) and apply update" },
-            { value: "overwrite", label: "Overwrite with new managed base" },
-          ],
-        }),
-      );
-      return decision;
-    },
-  });
-
-  const nextSteps: string[] = [];
-  if (result.writtenFiles.length > 0) {
-    nextSteps.push(`Updated ${result.writtenFiles.length} file(s) and .kanon.json.`);
-  }
-  if (plan.counts.queueAgent > 0) {
-    nextSteps.push(
-      `Run ${pc.bold("/kanon-bootstrap")} in T3 Code or GitHub Copilot desktop to complete ${plan.counts.queueAgent} Hybrid component(s).`,
-    );
-  }
-  if (plan.counts.staleAgent > 0) {
-    nextSteps.push(
-      `Run ${pc.bold("kanon agent-plan")} to inspect ${plan.counts.staleAgent} stale Hybrid artifact(s).`,
-    );
-  }
-  if (result.hadUnresolvedConflicts) {
-    nextSteps.push(`Skipped ${result.skippedConflicts.length} conflicted file(s); review diffs and re-run.`);
+  // 6. Phase 1: Deterministic apply
+  let hadUnresolvedConflicts = false;
+  let writtenCount = 0;
+  if (hasDeterministicChanges) {
+    const primaryStack = facts.stacks[0] ?? "typescript";
+    const stackAdapter = getStackAdapter(primaryStack);
+    const result = await applyPlan(plan, {
+      skipInstall: opts.skipInstall,
+      forceConflicts: opts.forceConflicts,
+      ...(stackAdapter !== undefined ? { stackAdapter } : {}),
+      resolveConflict: async (op) => {
+        if (opts.yes) {
+          return "skip";
+        }
+        const decision = abortIfCancelled(
+          await p.select<ConflictResolution>({
+            message: `Conflict on managed file ${op.path} (edited locally and updated in kanon):`,
+            initialValue: "keep",
+            options: [
+              { value: "keep", label: "Keep local file (skip update)" },
+              { value: "backup-overwrite", label: "Backup local (.kanon.bak) and apply update" },
+              { value: "overwrite", label: "Overwrite with new managed base" },
+            ],
+          }),
+        );
+        return decision;
+      },
+    });
+    hadUnresolvedConflicts = result.hadUnresolvedConflicts;
+    writtenCount = result.writtenFiles.length;
   }
 
-  p.outro(nextSteps.join(" "));
-  return result.hadUnresolvedConflicts ? 3 : 0;
+  // 7. Phase 2: Automated Hybrid Agent Execution (with deterministic validation + retry + checkpointing)
+  let agentFailed = false;
+  if (agentRunnerToRun !== undefined) {
+    const freshFacts = inspectRepo(facts.rootDir);
+    const summary = await runAutomatedAgentTasks({
+      rootDir: facts.rootDir,
+      facts: freshFacts,
+      runner: agentRunnerToRun,
+      ...(agentConfig?.model !== undefined ? { model: agentConfig.model } : {}),
+      includeStale: shouldSyncStale,
+      ...(opts.spawnAgent !== undefined ? { spawnAgent: opts.spawnAgent } : {}),
+      onTaskStart: (task, attempt, maxAttempts) => {
+        const retryTag = attempt > 1 ? ` (retry ${attempt}/${maxAttempts})` : "";
+        p.log.step(
+          `Running ${pc.bold(task.componentId)} via ${pc.cyan(agentRunnerToRun)} (/${task.skill})${retryTag}`,
+        );
+      },
+      onTaskResult: (outcome) => {
+        if (outcome.status === "completed") {
+          p.log.success(
+            `Verified and stamped ${outcome.componentId} (${outcome.syncCommit?.slice(0, 7) ?? "no-git"})`,
+          );
+        } else {
+          p.log.error(
+            `Failed ${outcome.componentId}: ${outcome.errors.join("; ")}`,
+          );
+        }
+      },
+    });
+    p.note(formatAutomatedSummary(summary), "Automated Hybrid Results");
+    agentFailed = !summary.allSucceeded;
+  }
+
+  // 8. Phase 3: Final deterministic gate check (./check.sh)
+  let gateFailed = false;
+  const checkScript = resolve(facts.rootDir, "check.sh");
+  if (!opts.skipCheck && !opts.skipInstall && existsSync(checkScript)) {
+    p.log.step("Running repository gate (./check.sh)");
+    try {
+      execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
+      p.log.success("Repository gate passed (./check.sh)");
+    } catch {
+      p.log.error("Repository gate failed (./check.sh). Review output above.");
+      gateFailed = true;
+    }
+  }
+
+  const closing: string[] = [];
+  if (writtenCount > 0) {
+    closing.push(`Updated ${writtenCount} file(s) and .kanon.json.`);
+  }
+  if (agentRunnerToRun === undefined && plan.counts.queueAgent > 0) {
+    closing.push(
+      `Queued ${plan.counts.queueAgent} Hybrid task(s); run ${pc.bold("kanon bootstrap")} or ${pc.bold("/kanon-bootstrap")} whenever ready.`,
+    );
+  }
+  if (hadUnresolvedConflicts) {
+    closing.push("Some managed conflicts were skipped; resolve and re-run.");
+  }
+  if (agentFailed) {
+    closing.push("One or more Hybrid tasks failed validation; re-run `kanon bootstrap` to resume only unfinished tasks.");
+  }
+  if (closing.length === 0) {
+    closing.push("All deterministic and Hybrid layers are complete and verified.");
+  }
+
+  p.outro(closing.join(" "));
+  if (hadUnresolvedConflicts) return 3;
+  if (agentFailed || gateFailed) return 1;
+  return 0;
 }

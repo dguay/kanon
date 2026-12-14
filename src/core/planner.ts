@@ -8,6 +8,7 @@ import {
   KANON_VERSION,
   MANIFEST_SCHEMA_VERSION,
   hashContent,
+  type AgentRunnerConfig,
   type AgentTaskRecord,
   type ComponentDefinition,
   type ComponentId,
@@ -27,6 +28,7 @@ export interface PlanInput {
   readonly selectedComponents: readonly ComponentId[];
   readonly optionsByComponent: ReadonlyMap<ComponentId, Record<string, unknown>>;
   readonly skills: SkillsConfig;
+  readonly agent?: AgentRunnerConfig;
   readonly registry: readonly ComponentDefinition[];
   readonly templatesDir: string;
   readonly readDiskFile?: (relativePath: string) => string | undefined;
@@ -466,6 +468,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     staleAgent: operations.filter((op) => op.kind === "flag-stale-agent").length,
   };
 
+  const resolvedAgent = input.agent ?? input.manifest?.agent;
   const nextManifest: KanonManifest = {
     schemaVersion: MANIFEST_SCHEMA_VERSION,
     kanonVersion: KANON_VERSION,
@@ -475,6 +478,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       packageManager: input.facts.packageManager,
     },
     skills: input.skills,
+    ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
     components: nextComponents,
   };
 

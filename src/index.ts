@@ -4,6 +4,7 @@ export * from "./core/inspector.js";
 export * from "./core/planner.js";
 export * from "./core/applier.js";
 export * from "./core/agent-bridge.js";
+export * from "./core/agent-runner.js";
 export * from "./core/templates.js";
 export * from "./core/patchers/json.js";
 export * from "./core/patchers/markers.js";

@@ -22,6 +22,12 @@ export type SkillMirrorTarget = ".github/skills" | ".cursor/skills" | ".claude/s
 export type MirrorStrategy = "symlink" | "copy";
 export type PackageManager = "pnpm" | "npm" | "yarn" | "bun";
 export type StackId = "typescript" | "python";
+export type AgentRunnerId = "claude" | "codex" | "opencode" | "copilot" | "manual";
+
+export interface AgentRunnerConfig {
+  readonly runner: AgentRunnerId;
+  readonly model?: string;
+}
 
 export const COMPONENT_IDS = [
   "strict-types",
@@ -194,6 +200,7 @@ export interface KanonManifest {
     readonly packageManager: PackageManager;
   };
   readonly skills: SkillsConfig;
+  readonly agent?: AgentRunnerConfig;
   readonly components: Readonly<Partial<Record<ComponentId, InstalledComponentRecord>>>;
 }
 

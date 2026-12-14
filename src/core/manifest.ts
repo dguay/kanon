@@ -23,6 +23,12 @@ const packageManagerSchema = z.enum(["pnpm", "npm", "yarn", "bun"]);
 const skillModeSchema = z.enum(["team-vendored", "personal-global"]);
 const mirrorTargetSchema = z.enum([".github/skills", ".cursor/skills", ".claude/skills"]);
 const mirrorStrategySchema = z.enum(["symlink", "copy"]);
+const agentRunnerIdSchema = z.enum(["claude", "codex", "opencode", "copilot", "manual"]);
+
+const agentRunnerConfigSchema = z.object({
+  runner: agentRunnerIdSchema,
+  model: z.string().min(1).optional(),
+});
 
 const trackedFileRecordSchema = z.object({
   ownership: ownershipSchema,
@@ -67,6 +73,7 @@ const manifestSchema = z.object({
     mirrors: z.array(mirrorTargetSchema),
     mirrorStrategy: mirrorStrategySchema,
   }),
+  agent: agentRunnerConfigSchema.optional(),
   components: z.record(z.string(), installedComponentSchema),
 });
 
@@ -135,11 +142,20 @@ export function loadManifest(rootDir: string): KanonManifest | undefined {
     }
   }
 
+  const agent =
+    parsed.agent !== undefined
+      ? {
+          runner: parsed.agent.runner,
+          ...(parsed.agent.model !== undefined ? { model: parsed.agent.model } : {}),
+        }
+      : undefined;
+
   return {
     schemaVersion: parsed.schemaVersion,
     kanonVersion: parsed.kanonVersion,
     stack: parsed.stack,
     skills: parsed.skills,
+    ...(agent !== undefined ? { agent } : {}),
     components,
   };
 }
@@ -168,6 +184,7 @@ export function serializeManifest(manifest: KanonManifest): string {
     kanonVersion: manifest.kanonVersion,
     stack: manifest.stack,
     skills: manifest.skills,
+    ...(manifest.agent !== undefined ? { agent: manifest.agent } : {}),
     components: sortedComponents,
   };
 
