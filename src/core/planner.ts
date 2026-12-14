@@ -1,0 +1,488 @@
+import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { countCommitsSince } from "./manifest.js";
+import { applyJsonPatch } from "./patchers/json.js";
+import { applyMarkerPatch } from "./patchers/markers.js";
+import {
+  COMPONENT_IDS,
+  KANON_VERSION,
+  MANIFEST_SCHEMA_VERSION,
+  hashContent,
+  type AgentTaskRecord,
+  type ComponentDefinition,
+  type ComponentId,
+  type InstalledComponentRecord,
+  type KanonManifest,
+  type PackageSpec,
+  type PlannedOp,
+  type ReconciliationPlan,
+  type RepoFacts,
+  type SkillsConfig,
+  type TrackedFileRecord,
+} from "./types.js";
+
+export interface PlanInput {
+  readonly facts: RepoFacts;
+  readonly manifest: KanonManifest | undefined;
+  readonly selectedComponents: readonly ComponentId[];
+  readonly optionsByComponent: ReadonlyMap<ComponentId, Record<string, unknown>>;
+  readonly skills: SkillsConfig;
+  readonly registry: readonly ComponentDefinition[];
+  readonly templatesDir: string;
+  readonly readDiskFile?: (relativePath: string) => string | undefined;
+  readonly countDriftCommits?: (syncCommit: string, coveredPaths: readonly string[]) => number;
+}
+
+function defaultReadDiskFile(rootDir: string): (relativePath: string) => string | undefined {
+  return (relativePath: string) => {
+    const abs = resolve(rootDir, relativePath);
+    if (!existsSync(abs)) {
+      return undefined;
+    }
+    return readFileSync(abs, "utf8");
+  };
+}
+
+export function computePlan(input: PlanInput): ReconciliationPlan {
+  const readDisk = input.readDiskFile ?? defaultReadDiskFile(input.facts.rootDir);
+  const countDrift =
+    input.countDriftCommits ??
+    ((syncCommit: string, coveredPaths: readonly string[]) =>
+      countCommitsSince(input.facts.rootDir, syncCommit, coveredPaths));
+
+  const selectedSet = new Set<ComponentId>(input.selectedComponents);
+
+  // Order strictly by Poteto Pyramid layer (1 -> 5), then registry declaration order.
+  const orderedDefs = input.registry.filter((def) => selectedSet.has(def.id));
+
+  // Pre-validate options for every selected component so cross-component readers (e.g. AGENTS.md) see resolved options.
+  const resolvedOptions = new Map<ComponentId, Record<string, unknown>>();
+  for (const def of orderedDefs) {
+    const existingOpts = input.manifest?.components[def.id]?.options;
+    const suppliedOpts = input.optionsByComponent.get(def.id);
+    const mergedRaw = {
+      ...def.defaultOptions(input.facts),
+      ...(existingOpts ?? {}),
+      ...(suppliedOpts ?? {}),
+    };
+    const validated = def.optionsSchema.parse(mergedRaw);
+    resolvedOptions.set(def.id, validated);
+  }
+
+  const operations: PlannedOp[] = [];
+  const nextComponents: Partial<Record<ComponentId, InstalledComponentRecord>> = {};
+  const pendingDevPackages = new Map<string, PackageSpec>();
+  const pendingProdPackages = new Map<string, PackageSpec>();
+  const allSkillNames = new Set<string>();
+
+  // Track virtual file states across multiple patches to the same file (e.g. package.json or .gitignore).
+  const virtualFileContents = new Map<string, string | undefined>();
+  function getCurrentContent(relativePath: string): string | undefined {
+    if (virtualFileContents.has(relativePath)) {
+      return virtualFileContents.get(relativePath);
+    }
+    const content = readDisk(relativePath);
+    virtualFileContents.set(relativePath, content);
+    return content;
+  }
+
+  const existingDeps = new Set<string>([
+    ...Object.keys(input.facts.packageJson?.dependencies ?? {}),
+    ...Object.keys(input.facts.packageJson?.devDependencies ?? {}),
+  ]);
+
+  for (const def of orderedDefs) {
+    const options = resolvedOptions.get(def.id) ?? def.defaultOptions(input.facts);
+    const prevComponent = input.manifest?.components[def.id];
+    const blueprint = def.planArtifacts({
+      facts: input.facts,
+      options,
+      skills: input.skills,
+      selectedComponents: selectedSet,
+      allOptions: resolvedOptions,
+      templatesDir: input.templatesDir,
+    });
+
+    const trackedFiles: Record<string, TrackedFileRecord> = {
+      ...(prevComponent?.files ?? {}),
+    };
+    const ownedJsonKeys: Record<string, readonly string[]> = {
+      ...(prevComponent?.ownedJsonKeys ?? {}),
+    };
+
+    // 1. Direct desired files (managed | scaffold-once)
+    for (const desired of blueprint.files) {
+      const desiredHash = hashContent(desired.content);
+      const diskContent = getCurrentContent(desired.path);
+      const prevTracked = prevComponent?.files[desired.path];
+
+      if (desired.ownership === "scaffold-once") {
+        if (diskContent === undefined) {
+          operations.push({
+            kind: "create",
+            componentId: def.id,
+            path: desired.path,
+            ownership: "scaffold-once",
+            content: desired.content,
+            hash: desiredHash,
+            ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+          });
+          virtualFileContents.set(desired.path, desired.content);
+          trackedFiles[desired.path] = {
+            ownership: "scaffold-once",
+            baseHash: desiredHash,
+            ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+          };
+        } else {
+          operations.push({
+            kind: "noop",
+            componentId: def.id,
+            path: desired.path,
+            reason: "repo-owned-exists",
+          });
+          if (trackedFiles[desired.path] === undefined) {
+            trackedFiles[desired.path] = {
+              ownership: "scaffold-once",
+              baseHash: hashContent(diskContent),
+              ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+            };
+          }
+        }
+        continue;
+      }
+
+      // ownership === "managed"
+      if (diskContent === undefined) {
+        operations.push({
+          kind: "create",
+          componentId: def.id,
+          path: desired.path,
+          ownership: "managed",
+          content: desired.content,
+          hash: desiredHash,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        });
+        virtualFileContents.set(desired.path, desired.content);
+        trackedFiles[desired.path] = {
+          ownership: "managed",
+          baseHash: desiredHash,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        };
+        continue;
+      }
+
+      const diskHash = hashContent(diskContent);
+      if (diskHash === desiredHash) {
+        operations.push({
+          kind: "noop",
+          componentId: def.id,
+          path: desired.path,
+          reason: "up-to-date",
+        });
+        trackedFiles[desired.path] = {
+          ownership: "managed",
+          baseHash: desiredHash,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        };
+        continue;
+      }
+
+      if (prevTracked !== undefined && diskHash === prevTracked.baseHash) {
+        // Untouched locally, template updated -> clean automatic upgrade
+        operations.push({
+          kind: "upgrade",
+          componentId: def.id,
+          path: desired.path,
+          fromHash: prevTracked.baseHash,
+          toHash: desiredHash,
+          content: desired.content,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        });
+        virtualFileContents.set(desired.path, desired.content);
+        trackedFiles[desired.path] = {
+          ownership: "managed",
+          baseHash: desiredHash,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        };
+      } else if (prevTracked !== undefined && desiredHash === prevTracked.baseHash) {
+        // Template did not change, user modified managed file locally
+        operations.push({
+          kind: "local-drift",
+          componentId: def.id,
+          path: desired.path,
+          baseHash: prevTracked.baseHash,
+          diskHash,
+        });
+      } else {
+        // Both local edits (or unmanaged pre-existing file) and template differ -> conflict
+        operations.push({
+          kind: "conflict",
+          componentId: def.id,
+          path: desired.path,
+          baseHash: prevTracked?.baseHash ?? diskHash,
+          diskHash,
+          desiredContent: desired.content,
+          desiredHash,
+          ...(desired.executable !== undefined ? { executable: desired.executable } : {}),
+        });
+      }
+    }
+
+    // 2. Structured JSON patches (merged ownership)
+    for (const jsonPatch of blueprint.jsonPatches ?? []) {
+      const diskContent = getCurrentContent(jsonPatch.path);
+      if (diskContent === undefined && jsonPatch.createIfMissing !== true) {
+        continue;
+      }
+      const result = applyJsonPatch(diskContent, jsonPatch);
+      ownedJsonKeys[jsonPatch.path] = result.ownedKeys;
+
+      if (!result.changed) {
+        operations.push({
+          kind: "noop",
+          componentId: def.id,
+          path: jsonPatch.path,
+          reason: "up-to-date",
+        });
+        trackedFiles[jsonPatch.path] = {
+          ownership: "merged",
+          baseHash: hashContent(result.nextContent),
+        };
+      } else {
+        const nextHash = hashContent(result.nextContent);
+        operations.push({
+          kind: "patch-json",
+          componentId: def.id,
+          path: jsonPatch.path,
+          ownedKeys: result.ownedKeys,
+          changedKeys: result.changedKeys,
+          nextContent: result.nextContent,
+          hash: nextHash,
+        });
+        virtualFileContents.set(jsonPatch.path, result.nextContent);
+        trackedFiles[jsonPatch.path] = {
+          ownership: "merged",
+          baseHash: nextHash,
+        };
+      }
+    }
+
+    // 3. Delimited marker patches (merged ownership)
+    for (const markerPatch of blueprint.markerPatches ?? []) {
+      const diskContent = getCurrentContent(markerPatch.path);
+      const result = applyMarkerPatch(diskContent, markerPatch);
+      const nextHash = hashContent(result.nextContent);
+
+      if (!result.changed) {
+        operations.push({
+          kind: "noop",
+          componentId: def.id,
+          path: markerPatch.path,
+          reason: "up-to-date",
+        });
+      } else {
+        operations.push({
+          kind: "patch-marker",
+          componentId: def.id,
+          path: markerPatch.path,
+          markerId: markerPatch.markerId,
+          nextContent: result.nextContent,
+          hash: nextHash,
+        });
+        virtualFileContents.set(markerPatch.path, result.nextContent);
+      }
+
+      trackedFiles[markerPatch.path] = {
+        ownership: "merged",
+        baseHash: nextHash,
+      };
+    }
+
+    // 4. Packages to install (deduped, skip already installed)
+    for (const pkg of blueprint.packages ?? []) {
+      if (existingDeps.has(pkg.name)) {
+        continue;
+      }
+      if (pkg.dev) {
+        pendingDevPackages.set(pkg.name, pkg);
+      } else {
+        pendingProdPackages.set(pkg.name, pkg);
+      }
+    }
+
+    // 5. Track skill names for mirroring
+    for (const skillName of blueprint.skillNames ?? []) {
+      allSkillNames.add(skillName);
+    }
+
+    // 6. Hybrid agent task queueing & staleness check
+    let nextAgentTask: AgentTaskRecord | undefined = prevComponent?.agentTask;
+    if (blueprint.agentTask !== undefined) {
+      const spec = blueprint.agentTask;
+      const prevTask = prevComponent?.agentTask;
+      if (prevTask === undefined) {
+        const queued: AgentTaskRecord = {
+          generatorSkill: spec.generatorSkill,
+          ...(spec.maintainSkill !== undefined ? { maintainSkill: spec.maintainSkill } : {}),
+          status: "pending",
+          templateVersion: spec.templateVersion,
+          expectedPaths: spec.expectedPaths,
+          coveredPaths: spec.defaultCoveredPaths,
+          summary: spec.summary,
+          proofStandard: spec.proofStandard,
+        };
+        nextAgentTask = queued;
+        operations.push({
+          kind: "queue-agent",
+          componentId: def.id,
+          skill: spec.generatorSkill,
+          reason: "new",
+          task: queued,
+        });
+      } else if (prevTask.status === "pending") {
+        const updatedPending: AgentTaskRecord = {
+          ...prevTask,
+          generatorSkill: spec.generatorSkill,
+          ...(spec.maintainSkill !== undefined ? { maintainSkill: spec.maintainSkill } : {}),
+          templateVersion: spec.templateVersion,
+          expectedPaths: spec.expectedPaths,
+          summary: spec.summary,
+          proofStandard: spec.proofStandard,
+        };
+        nextAgentTask = updatedPending;
+        operations.push({
+          kind: "queue-agent",
+          componentId: def.id,
+          skill: spec.generatorSkill,
+          reason: prevTask.templateVersion < spec.templateVersion ? "schema-upgrade" : "new",
+          task: updatedPending,
+        });
+      } else if (prevTask.templateVersion < spec.templateVersion) {
+        const upgradedTask: AgentTaskRecord = {
+          ...prevTask,
+          status: "pending",
+          templateVersion: spec.templateVersion,
+          summary: spec.summary,
+          proofStandard: spec.proofStandard,
+        };
+        nextAgentTask = upgradedTask;
+        operations.push({
+          kind: "queue-agent",
+          componentId: def.id,
+          skill: spec.maintainSkill ?? spec.generatorSkill,
+          reason: "schema-upgrade",
+          task: upgradedTask,
+        });
+      } else if (prevTask.syncCommit !== undefined && spec.maintainSkill !== undefined) {
+        const commitsBehind = countDrift(prevTask.syncCommit, prevTask.coveredPaths);
+        if (commitsBehind > 0) {
+          operations.push({
+            kind: "flag-stale-agent",
+            componentId: def.id,
+            maintainSkill: spec.maintainSkill,
+            commitsBehind,
+            syncCommit: prevTask.syncCommit,
+            coveredPaths: prevTask.coveredPaths,
+          });
+        }
+      }
+    }
+
+    nextComponents[def.id] = {
+      version: KANON_VERSION,
+      options,
+      files: trackedFiles,
+      ownedJsonKeys,
+      ...(blueprint.skillNames !== undefined && blueprint.skillNames.length > 0
+        ? { skillNames: blueprint.skillNames }
+        : {}),
+      ...(nextAgentTask !== undefined ? { agentTask: nextAgentTask } : {}),
+    };
+  }
+
+  // Normalize baseHash on shared merged files (e.g. package.json, .gitignore) to the final post-plan content
+  // so every component records the exact final disk hash and Run 2 produces zero manifest diff.
+  for (const id of COMPONENT_IDS) {
+    const rec = nextComponents[id];
+    if (rec === undefined) continue;
+    let updatedFiles: Record<string, TrackedFileRecord> | undefined;
+    for (const [filePath, tracked] of Object.entries(rec.files)) {
+      if (tracked.ownership !== "merged") continue;
+      const finalContent = virtualFileContents.get(filePath);
+      if (finalContent === undefined) continue;
+      const finalHash = hashContent(finalContent);
+      if (tracked.baseHash !== finalHash) {
+        if (updatedFiles === undefined) {
+          updatedFiles = { ...rec.files };
+        }
+        updatedFiles[filePath] = { ...tracked, baseHash: finalHash };
+      }
+    }
+    if (updatedFiles !== undefined) {
+      nextComponents[id] = { ...rec, files: updatedFiles };
+    }
+  }
+
+  // Preserve previously installed components that were not part of a partial run (e.g. `kanon upgrade --only lint-rules`).
+  if (input.manifest !== undefined) {
+    for (const id of COMPONENT_IDS) {
+      const prevRec = input.manifest.components[id];
+      if (prevRec !== undefined && nextComponents[id] === undefined) {
+        nextComponents[id] = prevRec;
+        for (const skillName of prevRec.skillNames ?? []) {
+          allSkillNames.add(skillName);
+        }
+      }
+    }
+  }
+
+  if (pendingDevPackages.size > 0 || pendingProdPackages.size > 0) {
+    operations.push({
+      kind: "install-packages",
+      packageManager: input.facts.packageManager,
+      devPackages: [...pendingDevPackages.values()],
+      prodPackages: [...pendingProdPackages.values()],
+    });
+  }
+
+  if (input.skills.mirrors.length > 0 && allSkillNames.size > 0) {
+    operations.push({
+      kind: "mirror-skills",
+      canonicalDir: input.skills.canonicalDir,
+      mirrors: input.skills.mirrors,
+      strategy: input.skills.mirrorStrategy,
+      skillNames: [...allSkillNames].sort((a, b) => a.localeCompare(b)),
+    });
+  }
+
+  const counts = {
+    create: operations.filter((op) => op.kind === "create").length,
+    upgrade: operations.filter((op) => op.kind === "upgrade").length,
+    patch: operations.filter((op) => op.kind === "patch-json" || op.kind === "patch-marker").length,
+    conflict: operations.filter((op) => op.kind === "conflict").length,
+    localDrift: operations.filter((op) => op.kind === "local-drift").length,
+    noop: operations.filter((op) => op.kind === "noop").length,
+    queueAgent: operations.filter((op) => op.kind === "queue-agent").length,
+    staleAgent: operations.filter((op) => op.kind === "flag-stale-agent").length,
+  };
+
+  const nextManifest: KanonManifest = {
+    schemaVersion: MANIFEST_SCHEMA_VERSION,
+    kanonVersion: KANON_VERSION,
+    stack: {
+      languages: input.facts.stacks,
+      frameworks: input.facts.frameworks,
+      packageManager: input.facts.packageManager,
+    },
+    skills: input.skills,
+    components: nextComponents,
+  };
+
+  return {
+    rootDir: input.facts.rootDir,
+    selectedComponents: orderedDefs.map((def) => def.id),
+    operations,
+    nextManifest,
+    counts,
+  };
+}

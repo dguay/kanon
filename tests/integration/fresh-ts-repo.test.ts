@@ -1,0 +1,131 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { runCli } from "../../src/cli/index.js";
+import { applyPlan } from "../../src/core/applier.js";
+import { inspectRepo } from "../../src/core/inspector.js";
+import { loadManifest } from "../../src/core/manifest.js";
+import { computePlan } from "../../src/core/planner.js";
+import { resolveTemplatesDir } from "../../src/core/templates.js";
+import { COMPONENT_IDS } from "../../src/core/types.js";
+import { COMPONENT_REGISTRY } from "../../src/registry/index.js";
+
+const tempDirs: string[] = [];
+
+function createTempTsRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "kanon-fresh-"));
+  tempDirs.push(dir);
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@kanon.local"], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Kanon Test"], { cwd: dir, stdio: "ignore" });
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify(
+      {
+        name: "acme-app",
+        version: "0.0.1",
+        dependencies: { react: "^19.0.0" },
+        scripts: { dev: "vite" },
+      },
+      null,
+      2,
+    ),
+  );
+  writeFileSync(join(dir, "pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+  writeFileSync(join(dir, "src/index.ts"), "export const hello = (): string => 'hi';\n");
+  execFileSync("git", ["add", "."], { cwd: dir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "ignore" });
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("fresh TypeScript/React repository end-to-end", () => {
+  it("installs all 15 components, mirrors skills via symlinks, and is 100% idempotent on re-run", async () => {
+    const repo = createTempTsRepo();
+    const facts = inspectRepo(repo);
+    expect(facts.frameworks).toContain("react");
+    expect(facts.packageManager).toBe("pnpm");
+
+    const skills = {
+      mode: "team-vendored" as const,
+      canonicalDir: ".agents/skills",
+      mirrors: [".github/skills"] as const,
+      mirrorStrategy: "symlink" as const,
+    };
+
+    const plan1 = computePlan({
+      facts,
+      manifest: undefined,
+      selectedComponents: [...COMPONENT_IDS],
+      optionsByComponent: new Map(),
+      skills,
+      registry: COMPONENT_REGISTRY,
+      templatesDir: resolveTemplatesDir(),
+    });
+
+    const apply1 = await applyPlan(plan1, { skipInstall: true });
+    expect(apply1.writtenFiles.length).toBeGreaterThan(20);
+    expect(apply1.manifestChanged).toBe(true);
+    expect(apply1.hadUnresolvedConflicts).toBe(false);
+
+    // Check key Pyramid artifacts exist across all 5 layers
+    expect(existsSync(join(repo, ".kanon/tsconfig.base.json"))).toBe(true);
+    expect(existsSync(join(repo, "GLOSSARY.md"))).toBe(true);
+    expect(existsSync(join(repo, ".kanon/eslint.base.mjs"))).toBe(true);
+    expect(existsSync(join(repo, "eslint.config.mjs"))).toBe(true);
+    expect(existsSync(join(repo, ".kanon/boundaries.base.cjs"))).toBe(true);
+    expect(existsSync(join(repo, ".kanon/knip.base.json"))).toBe(true);
+    expect(existsSync(join(repo, "check.sh"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/verify-acme-app/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/debug-acme-app/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, "verification/bombadil/spec.ts"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/statechart/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/correct/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/kanon-bootstrap/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/domain-modeling/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, "AGENTS.md"))).toBe(true);
+    expect(existsSync(join(repo, ".github/pull_request_template.md"))).toBe(true);
+
+    // Verify React useEffect ban is enabled in wrapper
+    const eslintWrapper = readFileSync(join(repo, "eslint.config.mjs"), "utf8");
+    expect(eslintWrapper).toContain("react: true");
+
+    // Verify symlink mirror created cleanly
+    const mirroredCorrect = join(repo, ".github/skills/correct");
+    expect(lstatSync(mirroredCorrect).isSymbolicLink()).toBe(true);
+
+    // Second run must perform ZERO mutations (idempotency invariant)
+    const planExit = await runCli(["plan", "--cwd", repo]);
+    expect(planExit).toBe(0);
+
+    const manifestAfter1 = loadManifest(repo);
+    expect(manifestAfter1).toBeDefined();
+
+    const plan2 = computePlan({
+      facts: inspectRepo(repo),
+      manifest: manifestAfter1,
+      selectedComponents: [...COMPONENT_IDS],
+      optionsByComponent: new Map(),
+      skills,
+      registry: COMPONENT_REGISTRY,
+      templatesDir: resolveTemplatesDir(),
+    });
+    expect(plan2.counts.create).toBe(0);
+    expect(plan2.counts.upgrade).toBe(0);
+    expect(plan2.counts.patch).toBe(0);
+    expect(plan2.counts.conflict).toBe(0);
+
+    const apply2 = await applyPlan(plan2, { skipInstall: true });
+    expect(apply2.writtenFiles).toEqual([]);
+    expect(apply2.manifestChanged).toBe(false);
+  });
+});

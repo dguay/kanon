@@ -1,0 +1,15 @@
+#!/bin/sh
+# Managed by kanon (check-gate). Do not edit directly; add custom repo checks in ./check.sh.
+set -eu
+
+PKG_RUN="{{pkgRun}}"
+
+run_if_script() {
+  script_name="$1"
+  if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['$script_name'] ? 0 : 1)" 2>/dev/null; then
+    echo "[kanon:check] $script_name"
+    $PKG_RUN "$script_name"
+  fi
+}
+
+{{steps}}

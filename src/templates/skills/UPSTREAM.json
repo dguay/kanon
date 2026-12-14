@@ -1,0 +1,19 @@
+{
+  "sources": [
+    {
+      "name": "pstack",
+      "repo": "cursor/plugins",
+      "basePath": "pstack/skills",
+      "skills": [
+        "correct",
+        "create-verification-skill",
+        "maintain-verification-skill",
+        "create-formal-verification-skill",
+        "maintain-formal-verification-skill",
+        "statechart",
+        "no-prose",
+        "no-comments"
+      ]
+    }
+  ]
+}
