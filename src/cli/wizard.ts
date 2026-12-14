@@ -80,19 +80,18 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   } else {
     const modeChoice = abortIfCancelled(
       await p.select<SkillMode>({
-        message:
-          "How should generic methodology skills (domain-modeling, codebase-design, greenlight) be managed?",
+        message: "Commit shared skills (domain-modeling, codebase-design, greenlight) into this repo?",
         initialValue: manifest?.skills.mode ?? "team-vendored",
         options: [
           {
             value: "team-vendored",
-            label: "Team-vendored in repo (Recommended for work repos)",
-            hint: "Everyone and CI get identical skills",
+            label: "Yes, commit them here (Recommended for team repos)",
+            hint: "Teammates and CI get the same skills",
           },
           {
             value: "personal-global",
-            label: "Personal global reference",
-            hint: "Install repo upkeep skills only; rely on your local global skills",
+            label: "No, use my local global skills",
+            hint: "Install repo-specific skills only",
           },
         ],
       }),
@@ -101,7 +100,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     const mirrorsChoice = abortIfCancelled(
       await p.multiselect<SkillMirrorTarget>({
         message:
-          "Mirror canonical .agents/skills/ into extra tool directories? (Space to toggle, Enter to skip)",
+          "Skills install to .agents/skills/. Also link them for other tools? (Space to select, Enter to skip)",
         required: false,
         initialValues: [...(manifest?.skills.mirrors ?? [])],
         options: [
@@ -116,11 +115,19 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     if (mirrorsChoice.length > 0) {
       mirrorStrategy = abortIfCancelled(
         await p.select<MirrorStrategy>({
-          message: "Mirror strategy",
+          message: "How should those folders stay in sync with .agents/skills/?",
           initialValue: mirrorStrategy,
           options: [
-            { value: "symlink", label: "Relative symlinks (Recommended on macOS)" },
-            { value: "copy", label: "File copies (Windows compatibility)" },
+            {
+              value: "symlink",
+              label: "Symlinks (Recommended on macOS)",
+              hint: "Point to .agents/skills/ without duplicating files",
+            },
+            {
+              value: "copy",
+              label: "Copy files (Windows)",
+              hint: "Write separate copies if teammates cannot use symlinks",
+            },
           ],
         }),
       );
@@ -166,8 +173,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
 
     const picked = abortIfCancelled(
       await p.multiselect<ComponentId>({
-        message:
-          "Select components to install or reconcile (ordered top-down along the Poteto Pyramid)",
+        message: "Pick components to install or update (top-down along the Poteto Pyramid)",
         initialValues,
         options: available.map((def) => {
           const isInstalled = installedIds.has(def.id);
@@ -230,19 +236,20 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
         .map((r) => ({
           value: r.id,
           label: `${r.id} (${r.version ?? "installed"})`,
-          hint: "Run Hybrid setup automatically inside this wizard",
+          hint: "Runs automatically at the end of this wizard",
         }));
 
       const chosenRunner = abortIfCancelled(
         await p.select<AgentRunnerId>({
-          message: "Select agent CLI to automatically run Hybrid components (verify-<app>, debug-<app>, domain-model)",
+          message:
+            "Which agent CLI should generate the repo-specific skills (verify-<app>, debug-<app>, domain-model)?",
           initialValue: defaultRunner,
           options: [
             ...availableOptions,
             {
               value: "manual",
-              label: "Manual (/kanon-bootstrap later)",
-              hint: "Queue tasks in .kanon.json without invoking an agent CLI now",
+              label: "None, I will run /kanon-bootstrap myself",
+              hint: "Save tasks to .kanon.json without running an agent now",
             },
           ],
         }),
@@ -276,7 +283,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       );
       const surface = abortIfCancelled(
         await p.select<"web" | "cli" | "api" | "desktop" | "mobile">({
-          message: "Primary user surface for runtime verification",
+          message: "What kind of app is this? (sets how verify-<app> drives it)",
           initialValue: facts.frameworks.includes("react") ? "web" : "cli",
           options: [
             { value: "web", label: "Web UI (browser / Playwright / CDP)" },
@@ -376,7 +383,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       isExecutableAgentRunner(agentConfig.runner) &&
       abortIfCancelled(
         await p.confirm({
-          message: `Sync ${plan.counts.staleAgent} stale Hybrid artifact(s) automatically with ${agentConfig.runner}?`,
+          message: `Update ${plan.counts.staleAgent} outdated skill(s) with ${agentConfig.runner}?`,
           initialValue: true,
         }),
       ));
@@ -402,8 +409,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       await p.confirm({
         message:
           agentRunnerToRun !== undefined
-            ? `Apply deterministic layers and run ${agentRunnerToRun} for Hybrid tasks?`
-            : "Apply this plan?",
+            ? `Write these files and run ${agentRunnerToRun} to generate the repo-specific skills?`
+            : "Write these files now?",
         initialValue: true,
       }),
     );
