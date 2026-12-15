@@ -500,8 +500,16 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       message: "Primary formal verification toolchain",
       initialValue: "tla+",
       options: [
-        { value: "tla+", label: "TLA+ / TLC (concurrency, retries, state machines)" },
-        { value: "lean4", label: "Lean 4 (unbounded algorithm proofs)" },
+        {
+          value: "tla+",
+          label: "TLA+ / TLC (Recommended for most apps)",
+          hint: "Model checker: explores every interleaving for concurrency, retries, locks, and state machines",
+        },
+        {
+          value: "lean4",
+          label: "Lean 4",
+          hint: "Theorem prover: mathematically proves pure algorithms, parsers, or data invariants hold for all inputs",
+        },
       ],
     });
     optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
