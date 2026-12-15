@@ -4,6 +4,7 @@ import type { AutomatedRunSummary } from "../core/agent-runner.js";
 import {
   MANIFEST_FILENAME,
   PYRAMID_LAYER_NAMES,
+  SKILL_MIRROR_TOOL,
   type AgentRunnerId,
   type ComponentDefinition,
   type KanonManifest,
@@ -31,6 +32,8 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     ...(c.conflict > 0 ? [pc.red(`${c.conflict} conflict`)] : []),
     ...(c.adopt > 0 ? [pc.magenta(`${c.adopt} adopt`)] : []),
     ...(c.replace > 0 ? [pc.yellow(`${c.replace} replace`)] : []),
+    ...(c.promote > 0 ? [pc.magenta(`${c.promote} promote`)] : []),
+    ...(c.mirrorConflict > 0 ? [pc.red(`${c.mirrorConflict} mirror conflict`)] : []),
     ...(c.localDrift > 0 ? [pc.yellow(`${c.localDrift} local drift`)] : []),
     pc.dim(`${c.noop} up-to-date`),
   ];
@@ -51,7 +54,14 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
 
   const brownfieldOps = plan.operations.filter(
     (op): op is Extract<PlannedOp, { kind: "adopt" | "replace" }> =>
-      op.kind === "adopt" || op.kind === "replace",
+      (op.kind === "adopt" || op.kind === "replace") && op.tool !== SKILL_MIRROR_TOOL,
+  );
+
+  const mirrorConflictOps = plan.operations.filter(
+    (op): op is MirrorConflictOp =>
+      op.kind === "mirror-conflict" ||
+      op.kind === "promote-skill" ||
+      ((op.kind === "adopt" || op.kind === "replace") && op.tool === SKILL_MIRROR_TOOL),
   );
 
   const pkgOps = plan.operations.filter(
@@ -69,6 +79,7 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
 
   const hasAnyWork =
     brownfieldOps.length > 0 ||
+    mirrorConflictOps.length > 0 ||
     fileOps.length > 0 ||
     pkgOps.length > 0 ||
     mirrorOps.length > 0 ||
@@ -92,6 +103,15 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     }
   }
 
+  // 0b. Pre-existing entries at skill mirror targets (never touched without an explicit resolution)
+  if (mirrorConflictOps.length > 0) {
+    lines.push("");
+    lines.push(pc.bold("Existing skill mirror entries (path):"));
+    for (const op of mirrorConflictOps) {
+      lines.push(formatMirrorConflictOp(op));
+    }
+  }
+
   // 1. Files and exact destination paths
   if (fileOps.length > 0) {
     lines.push("");
@@ -107,8 +127,10 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     lines.push("");
     lines.push(pc.bold("Skill folder links (path):"));
     for (const op of mirrorOps) {
+      const excluded = new Set(op.excluded);
       for (const mirrorDir of op.mirrors) {
         for (const skillName of op.skillNames) {
+          if (excluded.has(`${mirrorDir}/${skillName}`)) continue;
           lines.push(
             `  ${pc.blue(op.strategy.toUpperCase().padEnd(8))} ${mirrorDir}/${skillName} -> ${op.canonicalDir}/${skillName}`,
           );
@@ -154,6 +176,27 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
   }
 
   return lines.join("\n");
+}
+
+type MirrorConflictOp = Extract<PlannedOp, { kind: "mirror-conflict" | "promote-skill" | "adopt" | "replace" }>;
+
+function formatMirrorConflictOp(op: MirrorConflictOp): string {
+  switch (op.kind) {
+    case "mirror-conflict": {
+      const found = op.found === "symlink" ? `symlink to ${op.linkTarget ?? "?"}` : `existing ${op.found}`;
+      return `  ${pc.red("CONFLICT")} ${op.path} ${pc.dim(`(${found}, not linked to ${op.canonicalPath}; left untouched until resolved: ${op.resolutions.join(" | ")})`)}`;
+    }
+    case "promote-skill":
+      return `  ${pc.magenta("PROMOTE ")} ${op.path} -> ${op.canonicalPath} ${pc.dim("(moved into canonical skills, mirror linked back)")}`;
+    case "adopt":
+      return `  ${pc.magenta("KEEP    ")} ${op.path} ${pc.dim("(kept local; not linked)")}`;
+    case "replace":
+      return `  ${pc.yellow("REPLACE ")} ${op.path} -> ${op.backupPath} ${pc.dim("(moved aside, mirror linked to canonical skill)")}`;
+    default: {
+      const _exhaustive: never = op;
+      return _exhaustive;
+    }
+  }
 }
 
 function formatBrownfieldOp(op: Extract<PlannedOp, { kind: "adopt" | "replace" }>): string {

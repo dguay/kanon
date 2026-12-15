@@ -63,6 +63,35 @@ export function hashContent(content: string): FileHash {
   return `sha256:${digest}`;
 }
 
+/**
+ * How a pre-existing entry at a planned skill mirror target (e.g. `.claude/skills/<name>`) is resolved. Reuses the
+ * brownfield vocabulary: `adopt` keeps the mirror entry local and untouched ("Keep mirror local"), `replace` moves it to
+ * `<mirror>/<name>.kanon.bak` before linking ("Backup & replace"), and `promote` moves it into the canonical skills
+ * directory and links the mirror back to it ("Promote to canonical & link back").
+ */
+export type MirrorConflictResolution = "promote" | "adopt" | "replace";
+
+/** Brownfield `tool` label used on `adopt`/`replace` operations that resolve a skill mirror conflict. */
+export const SKILL_MIRROR_TOOL = "skill-mirror";
+
+/** Read-only view of a path a skill mirror would occupy, as seen by the planner. */
+export type MirrorPathState =
+  | { readonly kind: "missing" }
+  | { readonly kind: "file" }
+  | { readonly kind: "directory"; readonly treeHash: FileHash }
+  | {
+      readonly kind: "symlink";
+      readonly target: string;
+      /** Repo-relative, `/`-separated path the link points at (starts with `..` when outside the repo). */
+      readonly resolvedPath: string;
+    };
+
+/** Persisted decision for one mirror target path, keyed by that path in the Manifest. */
+export interface MirrorConflictRecord {
+  readonly resolution: MirrorConflictResolution;
+  readonly backup?: string;
+}
+
 export interface DetectedPackageJson {
   readonly name: string | undefined;
   readonly dependencies: Readonly<Record<string, string>>;
@@ -278,6 +307,8 @@ export interface KanonManifest {
   readonly skills: SkillsConfig;
   readonly agent?: AgentRunnerConfig;
   readonly components: Readonly<Partial<Record<ComponentId, InstalledComponentRecord>>>;
+  /** Resolved skill mirror conflicts keyed by mirror target path (e.g. `.claude/skills/correct`). */
+  readonly mirrorConflicts?: Readonly<Record<string, MirrorConflictRecord>>;
 }
 
 export type PlannedOp =
@@ -292,7 +323,7 @@ export type PlannedOp =
       readonly componentId: ComponentId;
       readonly path: string;
       readonly tool: string;
-      readonly reason: "selected" | "major-mismatch";
+      readonly reason: "selected" | "major-mismatch" | "mirror-kept-local";
     }
   | {
       readonly kind: "replace";
@@ -300,6 +331,26 @@ export type PlannedOp =
       readonly path: string;
       readonly backupPath: string;
       readonly tool: string;
+    }
+  | {
+      /** Unresolved: a pre-existing entry occupies a planned skill mirror target. Applying never touches it. */
+      readonly kind: "mirror-conflict";
+      readonly componentId: ComponentId;
+      readonly path: string;
+      readonly mirrorDir: SkillMirrorTarget;
+      readonly skillName: string;
+      readonly canonicalPath: string;
+      readonly found: "directory" | "file" | "symlink";
+      readonly linkTarget?: string;
+      readonly resolutions: readonly MirrorConflictResolution[];
+      readonly defaultResolution: MirrorConflictResolution;
+    }
+  | {
+      /** Move a pre-existing mirror skill directory into the canonical skills directory (rename, never copy). */
+      readonly kind: "promote-skill";
+      readonly componentId: ComponentId;
+      readonly path: string;
+      readonly canonicalPath: string;
     }
   | {
       readonly kind: "create";
@@ -365,6 +416,13 @@ export type PlannedOp =
       readonly mirrors: readonly SkillMirrorTarget[];
       readonly strategy: MirrorStrategy;
       readonly skillNames: readonly string[];
+      /** Mirror target paths left untouched (kept local or unresolved conflicts). */
+      readonly excluded: readonly string[];
+      /**
+       * Existing real directories the planner proved to be kanon copies of the canonical skill (identical tree hash),
+       * so the applier may refresh them. Any other non-symlink entry is never removed.
+       */
+      readonly ownedCopies: readonly { readonly path: string; readonly treeHash: FileHash }[];
     }
   | {
       readonly kind: "queue-agent";
@@ -394,6 +452,8 @@ export interface ReconciliationPlan {
     readonly conflict: number;
     readonly adopt: number;
     readonly replace: number;
+    readonly promote: number;
+    readonly mirrorConflict: number;
     readonly localDrift: number;
     readonly noop: number;
     readonly queueAgent: number;

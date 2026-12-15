@@ -53,7 +53,7 @@ You do not need to remember separate `init`, `upgrade`, `add`, or `bootstrap` co
 
 ```sh
 kanon                   # Main adaptive wizard (setup, update, add components, sync skills)
-kanon --dry-run         # Preview every item and destination path without changing anything
+kanon --dry-run         # Preview every item and destination path without changing anything (exit 3 on unresolved conflicts)
 kanon status            # Read-only Pyramid scorecard and git drift check
 kanon doctor            # Verify Node, package manager, local agent CLIs, and ./check.sh
 kanon agent-plan        # Internal bridge command for manual /kanon-bootstrap runs
@@ -93,6 +93,16 @@ On first install, `kanon` checks for an equivalent the repo already has. For `li
 - **Backup & replace**: moves the existing config to `<file>.kanon.bak` (not gitignored), scaffolds kanon's `eslint.config.mjs`, and reminds you to review and remove the backups.
 
 If the repo pins an older ESLint major than kanon's preset, choosing Merge/wire or Backup & replace asks you to either upgrade that major explicitly or fall back to Adopt as-is. Plans and `--dry-run` list these decisions as `ADOPT` / `REPLACE`. Re-runs keep the recorded decision without prompting again. To change it, use "Add or change components".
+
+### Skill mirror conflicts
+
+When you link skills into `.claude/skills`, `.cursor/skills`, `.github/skills`, `.gemini/skills`, or `.codex/skills`, `kanon` never deletes a real directory, file, or foreign symlink that already sits where it would link one of its skills. The plan lists each one as a mirror `CONFLICT`. `--dry-run` exits with code `3` while any are unresolved. A real run asks you how to handle each one:
+
+- **Promote to canonical & link back** (default when `.agents/skills/<name>` does not exist yet): moves the directory to `.agents/skills/<name>` and links (or copies) it back. If kanon's own `SKILL.md` differs, it shows up as a normal file conflict.
+- **Keep mirror local**: leaves it untouched and records the choice in `.kanon.json`, so later runs don't ask again.
+- **Backup & replace**: moves it to `<mirror>/<name>.kanon.bak` (not gitignored), installs kanon's link or copy, and reminds you to review and remove the backup.
+
+Other skills in those folders are never touched. With the copy strategy, kanon refreshes a copy only when it still matches the canonical skill byte for byte. An edited copy is reported as a conflict.
 
 ## Dependencies & curated references
 
