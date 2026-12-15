@@ -1,5 +1,5 @@
 import pc from "picocolors";
-import type { AgentPlanPayload } from "../core/agent-bridge.js";
+import type { AgentPlanPayload, AgentTaskItem } from "../core/agent-bridge.js";
 import type { AutomatedRunSummary } from "../core/agent-runner.js";
 import {
   MANIFEST_FILENAME,
@@ -70,9 +70,11 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
   const mirrorOps = plan.operations.filter(
     (op): op is Extract<PlannedOp, { kind: "mirror-skills" }> => op.kind === "mirror-skills",
   );
-  const queueOps = plan.operations.filter(
+  const allQueueOps = plan.operations.filter(
     (op): op is Extract<PlannedOp, { kind: "queue-agent" }> => op.kind === "queue-agent",
   );
+  const queueOps = allQueueOps.filter((op) => op.task.merge === undefined);
+  const mergeOps = allQueueOps.filter((op) => op.task.merge !== undefined);
   const staleOps = plan.operations.filter(
     (op): op is Extract<PlannedOp, { kind: "flag-stale-agent" }> => op.kind === "flag-stale-agent",
   );
@@ -83,7 +85,7 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     fileOps.length > 0 ||
     pkgOps.length > 0 ||
     mirrorOps.length > 0 ||
-    queueOps.length > 0 ||
+    allQueueOps.length > 0 ||
     staleOps.length > 0;
 
   if (!hasAnyWork) {
@@ -154,13 +156,27 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     }
   }
 
-  // 4. Repo-specific skills to generate or sync with agent CLI
+  const runnerLabel =
+    opts.agentRunner !== undefined && opts.agentRunner !== "manual"
+      ? `will run via ${opts.agentRunner}`
+      : "queued for /kanon-bootstrap";
+
+  // 4. Existing configs that must import/extend kanon presets (static-config merge Agent Tasks)
+  if (mergeOps.length > 0) {
+    lines.push("");
+    lines.push(`${pc.bold("Existing config wiring")} ${pc.dim(`(${runnerLabel})`)}:`);
+    for (const op of mergeOps) {
+      const merge = op.task.merge;
+      if (merge === undefined) continue;
+      lines.push(
+        `  ${pc.magenta("MERGE   ")} ${merge.target} <- ${merge.references.join(", ")} ${pc.dim(`(${op.componentId}: existing config kept; wire presets in)`)}`,
+      );
+    }
+  }
+
+  // 5. Repo-specific skills to generate or sync with agent CLI
   if (queueOps.length > 0 || staleOps.length > 0) {
     lines.push("");
-    const runnerLabel =
-      opts.agentRunner !== undefined && opts.agentRunner !== "manual"
-        ? `will run via ${opts.agentRunner}`
-        : "queued for /kanon-bootstrap";
     lines.push(`${pc.bold("Repo-specific skills")} ${pc.dim(`(${runnerLabel})`)}:`);
     for (const op of queueOps) {
       lines.push(
@@ -268,9 +284,16 @@ export function formatStatus(
       const pending = agentPlan.pending.find((t) => t.componentId === def.id);
       const stale = agentPlan.stale.find((t) => t.componentId === def.id);
 
+      const merge = installed.agentTask?.merge;
       let badge = pc.green("installed");
-      if (pending !== undefined) {
+      if (pending?.merge !== undefined) {
+        badge = pc.magenta(
+          `pending merge: wire ${pending.merge.references.join(", ")} into ${pending.merge.target} (/${pending.skill})`,
+        );
+      } else if (pending !== undefined) {
         badge = pc.magenta(`pending bootstrap (/${pending.skill})`);
+      } else if (merge !== undefined) {
+        badge = pc.green(`wired into ${merge.target}`);
       } else if (stale !== undefined) {
         badge = pc.yellow(
           `stale (${stale.commitsBehind ?? 0} commits since ${(stale.syncCommit ?? "").slice(0, 7)}, run /${stale.skill})`,
@@ -313,17 +336,42 @@ export function formatAutomatedSummary(summary: AutomatedRunSummary): string {
     return lines.join("\n");
   }
   for (const outcome of summary.outcomes) {
+    const via = outcome.type === "static-config-merge" ? "config merge" : `/${outcome.skill}`;
     if (outcome.status === "completed") {
       const sha = outcome.syncCommit !== undefined ? ` (${outcome.syncCommit.slice(0, 7)})` : "";
       lines.push(
-        `  ${pc.green("DONE")}  ${outcome.componentId} via /${outcome.skill}${sha}` +
+        `  ${pc.green("DONE")}  ${outcome.componentId} via ${via}${sha}` +
           (outcome.attempts > 1 ? pc.dim(` [attempt ${outcome.attempts}]`) : ""),
       );
     } else {
       lines.push(
-        `  ${pc.red("FAIL")}  ${outcome.componentId} via /${outcome.skill}: ${outcome.errors.join("; ")}`,
+        `  ${pc.red("FAIL")}  ${outcome.componentId} via ${via}: ${outcome.errors.join("; ")}`,
       );
     }
   }
   return lines.join("\n");
+}
+
+/**
+ * Copy-paste wiring instructions for pending static-config merge tasks. Kept free of color codes inside the snippet so
+ * it can be pasted verbatim.
+ */
+export function formatMergeSnippets(items: readonly AgentTaskItem[]): string {
+  const blocks: string[] = [];
+  for (const item of items) {
+    const merge = item.merge;
+    if (merge === undefined) continue;
+    blocks.push(
+      [
+        `${pc.bold(merge.target)} ${pc.dim(`(${item.componentId}: must reference ${merge.references.join(", ")})`)}`,
+        "",
+        merge.snippet.trimEnd(),
+      ].join("\n"),
+    );
+  }
+  blocks.push(
+    "Paste the snippet yourself or run /kanon-bootstrap in your editor agent. " +
+      "The next `kanon` run detects the reference and marks the task completed automatically.",
+  );
+  return blocks.join("\n\n");
 }

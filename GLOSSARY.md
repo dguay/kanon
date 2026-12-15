@@ -14,7 +14,7 @@ The declarative desired state returned by a Component for a specific repository 
 
 ## Brownfield Resolution
 
-How a Component treats a pre-existing repository equivalent it detects on first install: `adopt` (Adoption), `merge` (install kanon presets alongside the existing artifact for wiring), or `replace` (Backup & replace). Each Component reports its detection, compatibility, and default resolution through the optional `detectBrownfield` hook; the planner applies the resolution and the major-version guard (merge/replace never mix an older installed major with kanon's preset major without an explicit upgrade).
+How a Component treats a pre-existing repository equivalent it detects on first install: `adopt` (Adoption), `merge` (install kanon presets alongside the existing artifact and queue a Static-config Merge Task to wire them in), or `replace` (Backup & replace). Each Component reports its detection, compatibility, and default resolution through the optional `detectBrownfield` hook; the planner applies the resolution and the major-version guard (merge/replace never mix an older installed major with kanon's preset major without an explicit upgrade).
 
 ## Component
 
@@ -46,6 +46,10 @@ The pure, ordered list of Reconciliation operations (`noop`, `create`, `upgrade`
 ## Promote to canonical
 
 The Mirror Conflict resolution offered when a mirror holds a real skill directory and `.agents/skills/<name>` does not exist yet. The directory is renamed (never copied) into the canonical skills directory, and the mirror is linked or copied back to it. If kanon's own skill files differ from the promoted ones, those files surface as regular conflicts.
+
+## Static-config Merge Task
+
+The Agent Task queued when a static Component resolves a Brownfield detection with **Merge/wire preset**. It is stored as the Component's `agentTask` with a `merge` field: the existing `target` config, the exact `.kanon/...` `references` it must import or extend, and a copy-paste `snippet`. It uses the same Manifest bridge as Hybrid tasks (`kanon agent-plan`, `/kanon-bootstrap`, automated agent CLIs), and its deterministic validator passes only when the target references every expected preset in a string literal that is not commented out. A pending task whose target already references the presets, for example after the user pasted the snippet, is marked completed on the next `kanon` run without prompts or an agent run.
 
 ## Stack Adapter
 
