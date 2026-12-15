@@ -193,11 +193,18 @@ const MERGE_RULE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = {
   js: "Import or extend every required preset",
   shell: "Invoke every required preset script as a command (it must keep running on every gate run)",
   yaml: "List every required preset path as a value (for example a `ruleDirs` entry)",
+  "package-script":
+    "Point package.json `scripts.check` to run every required gate script, and move any extra steps from the old `scripts.check` (such as `build`) into `check.sh` below `./.kanon/run-gate.sh`",
 };
 
-const SNIPPET_FENCE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = { js: "js", shell: "sh", yaml: "yaml" };
+const SNIPPET_FENCE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = {
+  js: "js",
+  shell: "sh",
+  yaml: "yaml",
+  "package-script": "jsonc",
+};
 
-/** Focused prompt for a static-config merge task: edit one existing config to wire kanon's preset(s) in. */
+/** Focused prompt for a static-config merge task: edit existing config(s) to wire kanon's preset(s) in. */
 function buildMergePrompt(
   facts: RepoFacts,
   task: AgentTaskItem,
@@ -205,6 +212,17 @@ function buildMergePrompt(
   retryErrors: readonly string[] | undefined,
 ): string {
   const refs = merge.references.map((ref) => `"${ref}"`).join(", ");
+  const extras = merge.extraTargets ?? [];
+  const allTargets = [merge.target, ...extras.map((extra) => extra.target)];
+  const targetLine =
+    extras.length === 0
+      ? `- The only file you may edit: ${merge.target}`
+      : `- Files you may edit: ${allTargets.join(", ")}`;
+  const extraRules = extras.map((extra, index) => {
+    const extraRefs = extra.references.map((ref) => `"${ref}"`).join(", ");
+    return `${index + 3}. In ${extra.target}: ${MERGE_RULE_BY_SYNTAX[extra.syntax ?? "js"]} using exactly ${extraRefs}; kanon validates this deterministically.`;
+  });
+  const baseRuleOffset = extras.length;
   return [
     `You are executing an automated kanon static-config merge task for repository "${facts.packageName}".`,
     "",
@@ -213,15 +231,18 @@ function buildMergePrompt(
     "- Mode: static-config merge (wire kanon preset into an existing config)",
     `- Goal: ${task.summary}`,
     `- Proof standard: ${task.proofStandard}`,
-    `- The only file you may edit: ${merge.target}`,
+    targetLine,
     `- Required preset module specifier(s), verbatim: ${refs}`,
     "",
     "## Strict Rules",
-    `1. Edit ${merge.target} in place. Do not create a second config file, and do not delete or rename ${merge.target}.`,
+    extras.length === 0
+      ? `1. Edit ${merge.target} in place. Do not create a second config file, and do not delete or rename ${merge.target}.`
+      : `1. Edit ${allTargets.join(" and ")} in place. Do not create duplicate config files, and do not delete or rename them.`,
     `2. ${MERGE_RULE_BY_SYNTAX[merge.syntax ?? "js"]} using exactly ${refs}; kanon validates this deterministically.`,
-    "3. Apply the kanon preset(s) first and keep every existing repo rule, plugin, ignore, and override after them, unchanged.",
-    "4. Do not edit the managed .kanon/ preset files; they are owned and upgraded by kanon.",
-    "5. Do NOT edit .kanon.json directly; kanon validates your edit and stamps .kanon.json automatically after you finish.",
+    ...extraRules,
+    `${3 + baseRuleOffset}. Apply the kanon preset(s) first and keep every existing repo rule, plugin, ignore, and override after them, unchanged.`,
+    `${4 + baseRuleOffset}. Do not edit the managed .kanon/ preset files; they are owned and upgraded by kanon.`,
+    `${5 + baseRuleOffset}. Do NOT edit .kanon.json directly; kanon validates your edit and stamps .kanon.json automatically after you finish.`,
     "",
     "## Reference Snippet (adapt to the existing config's structure)",
     `\`\`\`${SNIPPET_FENCE_BY_SYNTAX[merge.syntax ?? "js"]}`,

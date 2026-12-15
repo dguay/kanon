@@ -11,6 +11,7 @@ import {
 } from "../core/agent-runner.js";
 import { inspectRepo } from "../core/inspector.js";
 import { loadManifest } from "../core/manifest.js";
+import { scriptInvokesCheckGate } from "../core/static-config-merge.js";
 import {
   COMPONENT_IDS,
   KANON_VERSION,
@@ -221,13 +222,55 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
         : "None found on PATH (install claude, codex, or opencode for automated skill generation)",
   });
 
-  if (manifest?.components["check-gate"] !== undefined) {
-    const hasCheck = existsSync(resolve(facts.rootDir, "check.sh"));
-    checks.push({
-      name: "Canonical gate (./check.sh)",
-      status: hasCheck ? "green" : "red",
-      detail: hasCheck ? "present" : "missing (run `kanon`)",
-    });
+  const checkGateRecord = manifest?.components["check-gate"];
+  if (checkGateRecord !== undefined) {
+    const adoptedPaths =
+      checkGateRecord.brownfield?.resolution === "adopt" ? checkGateRecord.brownfield.paths : undefined;
+    const adoptedPkgOnly =
+      adoptedPaths !== undefined &&
+      !adoptedPaths.includes("check.sh") &&
+      adoptedPaths.includes("package.json#scripts.check");
+
+    if (adoptedPkgOnly) {
+      const checkScript = facts.packageJson?.scripts["check"];
+      checks.push({
+        name: "Canonical gate (package.json scripts.check)",
+        status: checkScript !== undefined && checkScript.trim().length > 0 ? "green" : "red",
+        detail:
+          checkScript !== undefined && checkScript.trim().length > 0
+            ? `adopted (${checkScript})`
+            : "missing in package.json (run `kanon`)",
+      });
+    } else {
+      const hasCheck = existsSync(resolve(facts.rootDir, "check.sh"));
+      checks.push({
+        name: "Canonical gate (./check.sh)",
+        status: hasCheck ? "green" : "red",
+        detail: hasCheck ? "present" : "missing (run `kanon`)",
+      });
+      if (facts.packageJson !== undefined) {
+        const checkScript = facts.packageJson.scripts["check"];
+        if (checkScript !== undefined && scriptInvokesCheckGate(checkScript)) {
+          checks.push({
+            name: "Package script (scripts.check)",
+            status: "green",
+            detail: `runs ./check.sh (${checkScript})`,
+          });
+        } else if (checkScript !== undefined) {
+          checks.push({
+            name: "Package script (scripts.check)",
+            status: "yellow",
+            detail: `"${checkScript}" does not run ./check.sh (point scripts.check to "./check.sh" and move extra steps into check.sh)`,
+          });
+        } else {
+          checks.push({
+            name: "Package script (scripts.check)",
+            status: "yellow",
+            detail: 'missing in package.json (add "check": "./check.sh")',
+          });
+        }
+      }
+    }
   }
 
   if (manifest !== undefined) {

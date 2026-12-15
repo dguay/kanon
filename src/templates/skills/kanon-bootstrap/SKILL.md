@@ -16,7 +16,7 @@ Execute the non-deterministic repository tailoring queued by the `kanon` CLI. Ne
    If both `pending` and `stale` are empty, report that all Hybrid verification artifacts are in sync and stop.
 
 2. **Wire static-config merges first.** For each `pending` item with `"type": "static-config-merge"`:
-   - Edit only `item.merge.target` (the repository's existing config). Import or extend every specifier in `item.merge.references` verbatim, using `item.merge.snippet` as the reference shape.
+   - Edit only `item.merge.target` (and each target in `item.merge.extraTargets`, when present). Wire every entry in `references` verbatim, using `item.merge.snippet` as the reference shape.
    - Apply the kanon preset(s) first and keep every existing rule, plugin, ignore, and override after them, unchanged. Never create a second config file and never edit the managed `.kanon/` presets.
    - Confirm the tool still loads the config (for ESLint: run the repo's lint script), then run `item.completeCommand`. kanon refuses to complete the task until the target references every expected preset.
 

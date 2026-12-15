@@ -40,11 +40,20 @@ const trackedFileRecordSchema = z.object({
   executable: z.boolean().optional(),
 });
 
+const mergeSyntaxSchema = z.enum(["js", "shell", "yaml", "package-script"]);
+
+const staticConfigMergeTargetSchema = z.object({
+  target: z.string().min(1),
+  references: z.array(z.string().min(1)).min(1),
+  syntax: mergeSyntaxSchema.optional(),
+});
+
 const staticConfigMergeSchema = z.object({
   target: z.string().min(1),
   references: z.array(z.string().min(1)).min(1),
   snippet: z.string(),
-  syntax: z.enum(["js", "shell", "yaml"]).optional(),
+  syntax: mergeSyntaxSchema.optional(),
+  extraTargets: z.array(staticConfigMergeTargetSchema).min(1).optional(),
 });
 
 const hybridAdoptionSchema = z.object({
@@ -194,6 +203,15 @@ function normalizeComponentRecord(
                     references: raw.agentTask.merge.references,
                     snippet: raw.agentTask.merge.snippet,
                     ...(raw.agentTask.merge.syntax !== undefined ? { syntax: raw.agentTask.merge.syntax } : {}),
+                    ...(raw.agentTask.merge.extraTargets !== undefined
+                      ? {
+                          extraTargets: raw.agentTask.merge.extraTargets.map((extra) => ({
+                            target: extra.target,
+                            references: extra.references,
+                            ...(extra.syntax !== undefined ? { syntax: extra.syntax } : {}),
+                          })),
+                        }
+                      : {}),
                   },
                 }
               : {}),
