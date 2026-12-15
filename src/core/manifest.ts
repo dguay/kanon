@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   COMPONENT_IDS,
   MANIFEST_FILENAME,
+  SKILL_MIRROR_TARGETS,
   type ComponentId,
   type FileHash,
   type InstalledComponentRecord,
@@ -21,7 +22,7 @@ const ownershipSchema = z.enum(["managed", "merged", "scaffold-once"]);
 const stackIdSchema = z.enum(["typescript", "python"]);
 const packageManagerSchema = z.enum(["pnpm", "npm", "yarn", "bun"]);
 const skillModeSchema = z.enum(["team-vendored", "personal-global"]);
-const mirrorTargetSchema = z.enum([".github/skills", ".cursor/skills", ".claude/skills"]);
+const mirrorTargetSchema = z.enum(SKILL_MIRROR_TARGETS);
 const mirrorStrategySchema = z.enum(["symlink", "copy"]);
 const agentRunnerIdSchema = z.enum(["claude", "codex", "opencode", "copilot", "manual"]);
 

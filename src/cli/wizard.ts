@@ -309,6 +309,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
         { value: ".github/skills", label: ".github/skills (GitHub Copilot)" },
         { value: ".cursor/skills", label: ".cursor/skills (Cursor)" },
         { value: ".claude/skills", label: ".claude/skills (Claude Code)" },
+        { value: ".gemini/skills", label: ".gemini/skills (Gemini CLI)" },
+        { value: ".codex/skills", label: ".codex/skills (Codex)" },
       ],
     });
 

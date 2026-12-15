@@ -53,11 +53,25 @@ describe("fresh TypeScript/React repository end-to-end", () => {
   it("supports --dry-run with zero writes, installs all 15 components, mirrors skills via symlinks, and is 100% idempotent", async () => {
     const repo = createTempTsRepo();
 
-    // Dry run walks the wizard without writing any files
+    // Dry run walks the wizard without writing any files and exposes Gemini & Codex mirror targets
+    const dryNotes: string[] = [];
+    const baseDryPrompts = createScriptedPrompts({
+      multiselect: (message, initialValues) =>
+        message.includes(".agents/skills/")
+          ? [".gemini/skills", ".codex/skills"]
+          : (initialValues ?? []),
+    });
     const dryCode = await runCli(["--cwd", repo, "--dry-run", "--skip-install", "--no-agent"], {
-      prompts: createScriptedPrompts(),
+      prompts: {
+        ...baseDryPrompts,
+        note: (message) => {
+          dryNotes.push(message);
+        },
+      },
     });
     expect(dryCode).toBe(0);
+    expect(dryNotes.join("\n")).toContain(".gemini/skills/correct -> .agents/skills/correct");
+    expect(dryNotes.join("\n")).toContain(".codex/skills/correct -> .agents/skills/correct");
     expect(existsSync(join(repo, ".kanon.json"))).toBe(false);
     expect(existsSync(join(repo, "eslint.config.mjs"))).toBe(false);
 
@@ -68,7 +82,7 @@ describe("fresh TypeScript/React repository end-to-end", () => {
     const skills = {
       mode: "team-vendored" as const,
       canonicalDir: ".agents/skills",
-      mirrors: [".github/skills"] as const,
+      mirrors: [".github/skills", ".gemini/skills", ".codex/skills"] as const,
       mirrorStrategy: "symlink" as const,
     };
 
@@ -110,13 +124,24 @@ describe("fresh TypeScript/React repository end-to-end", () => {
 
     const mirroredCorrect = join(repo, ".github/skills/correct");
     expect(lstatSync(mirroredCorrect).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(repo, ".gemini/skills/correct")).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(repo, ".codex/skills/correct")).isSymbolicLink()).toBe(true);
 
     // Second run must perform ZERO mutations
     const manifestAfter1 = loadManifest(repo);
     expect(manifestAfter1).toBeDefined();
+    expect(manifestAfter1?.skills.mirrors).toEqual([
+      ".github/skills",
+      ".gemini/skills",
+      ".codex/skills",
+    ]);
+
+    const factsAfter1 = inspectRepo(repo);
+    expect(factsAfter1.existingSkillDirs).toContain(".gemini/skills");
+    expect(factsAfter1.existingSkillDirs).toContain(".codex/skills");
 
     const plan2 = computePlan({
-      facts: inspectRepo(repo),
+      facts: factsAfter1,
       manifest: manifestAfter1,
       selectedComponents: [...COMPONENT_IDS],
       optionsByComponent: new Map(),
