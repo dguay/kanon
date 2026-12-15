@@ -73,6 +73,17 @@ function abortIfCancelled<T>(value: T | symbol): T {
   return value;
 }
 
+export function formatPromptOption<T extends string>(
+  opt: SelectOption<T>,
+): { readonly value: T; readonly label: string } {
+  // @clack/prompts hides `hint` on unfocused, unselected options; folding it into
+  // `label` keeps every option's explanation visible without hovering or selecting it.
+  return {
+    value: opt.value,
+    label: opt.hint !== undefined ? `${opt.label} ${pc.dim(`(${opt.hint})`)}` : opt.label,
+  };
+}
+
 function createClackPrompts(): WizardPrompts {
   return {
     intro: (msg) => {
@@ -105,11 +116,7 @@ function createClackPrompts(): WizardPrompts {
         await p.select<string>({
           message: opts.message,
           ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
-          options: opts.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-          })),
+          options: opts.options.map((opt) => formatPromptOption(opt)),
         }),
       );
       const matched = opts.options.find((opt) => opt.value === result);
@@ -129,11 +136,7 @@ function createClackPrompts(): WizardPrompts {
           message: opts.message,
           ...(opts.initialValues !== undefined ? { initialValues: [...opts.initialValues] } : {}),
           ...(opts.required !== undefined ? { required: opts.required } : {}),
-          options: opts.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-          })),
+          options: opts.options.map((opt) => formatPromptOption(opt)),
         }),
       );
       const selectedSet = new Set(result);
@@ -309,6 +312,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
         { value: ".github/skills", label: ".github/skills (GitHub Copilot)" },
         { value: ".cursor/skills", label: ".cursor/skills (Cursor)" },
         { value: ".claude/skills", label: ".claude/skills (Claude Code)" },
+        { value: ".gemini/skills", label: ".gemini/skills (Gemini CLI)" },
+        { value: ".codex/skills", label: ".codex/skills (Codex)" },
       ],
     });
 
@@ -391,6 +396,11 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     (id) => available.find((d) => d.id === id)?.mode === "hybrid",
   );
 
+  const needsAgentForUpdate =
+    action === "update" &&
+    manifest?.agent?.runner === "manual" &&
+    ((baselineAgentPlan?.pending.length ?? 0) > 0 || (baselineAgentPlan?.stale.length ?? 0) > 0);
+
   let agentConfig: AgentRunnerConfig | undefined = manifest?.agent;
   if (opts.noAgent) {
     agentConfig = { runner: "manual" };
@@ -399,8 +409,13 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       runner: opts.agentOverride,
       ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
     };
-  } else if (hasHybridSelected && (manifest?.agent === undefined || reconfigureSettings)) {
-    const defaultRunner = manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners);
+  } else if (
+    hasHybridSelected &&
+    (manifest?.agent === undefined || reconfigureSettings || needsAgentForUpdate)
+  ) {
+    const defaultRunner = needsAgentForUpdate
+      ? pickDefaultAgentRunner(detectedRunners)
+      : (manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners));
     const availableOptions = detectedRunners
       .filter((r) => r.available)
       .map((r) => ({
@@ -495,8 +510,16 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       message: "Primary formal verification toolchain",
       initialValue: "tla+",
       options: [
-        { value: "tla+", label: "TLA+ / TLC (concurrency, retries, state machines)" },
-        { value: "lean4", label: "Lean 4 (unbounded algorithm proofs)" },
+        {
+          value: "tla+",
+          label: "TLA+ / TLC (Recommended for most apps)",
+          hint: "Model checker: explores every interleaving for concurrency, retries, locks, and state machines",
+        },
+        {
+          value: "lean4",
+          label: "Lean 4",
+          hint: "Theorem prover: mathematically proves pure algorithms, parsers, or data invariants hold for all inputs",
+        },
       ],
     });
     optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
@@ -514,14 +537,22 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     templatesDir,
   });
 
+  const agentChanged =
+    manifest !== undefined &&
+    agentConfig !== undefined &&
+    (manifest.agent === undefined ||
+      agentConfig.runner !== manifest.agent.runner ||
+      agentConfig.model !== manifest.agent.model);
+
   const hasDeterministicChanges =
     plan.counts.create > 0 ||
     plan.counts.upgrade > 0 ||
     plan.counts.patch > 0 ||
     plan.counts.conflict > 0 ||
-    plan.operations.some((op) => op.kind === "install-packages" || op.kind === "mirror-skills") ||
+    (!opts.skipInstall && plan.operations.some((op) => op.kind === "install-packages")) ||
     manifest === undefined ||
-    reconfigureSettings;
+    reconfigureSettings ||
+    agentChanged;
 
   const executableRunner =
     !opts.noAgent && agentConfig !== undefined && isExecutableAgentRunner(agentConfig.runner)
@@ -558,6 +589,13 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
 
   if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
+    const remainingTasks = plan.counts.queueAgent + (syncStaleSkills ? plan.counts.staleAgent : 0);
+    if (remainingTasks > 0) {
+      ui.outro(
+        `No files to write. ${remainingTasks} repo-specific skill task(s) remain queued; run \`/kanon-bootstrap\` in your agent or re-run \`kanon --agent <cli>\`.`,
+      );
+      return 0;
+    }
     ui.outro("Everything is already up to date.");
     return 0;
   }
@@ -633,17 +671,27 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     agentFailed = !summary.allSucceeded;
   }
 
-  // 8. Phase 3: Final gate check (./check.sh)
+  // 8. Phase 3: Optional repository gate check (./check.sh)
   let gateFailed = false;
+  let gateSkipped = false;
   const checkScript = resolve(facts.rootDir, "check.sh");
   if (!opts.skipCheck && !opts.skipInstall && existsSync(checkScript)) {
-    ui.logStep("Running repository gate (./check.sh)");
-    try {
-      execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
-      ui.logSuccess("Repository gate passed (./check.sh)");
-    } catch {
-      ui.logError("Repository gate failed (./check.sh). Review output above.");
-      gateFailed = true;
+    const runGate = await ui.confirm({
+      message:
+        "Run repository gate (./check.sh) now? (Existing repos may have pre-existing lint or type errors)",
+      initialValue: false,
+    });
+    if (runGate) {
+      ui.logStep("Running repository gate (./check.sh)");
+      try {
+        execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
+        ui.logSuccess("Repository gate passed (./check.sh)");
+      } catch {
+        ui.logError("Repository gate failed (./check.sh). Review output above.");
+        gateFailed = true;
+      }
+    } else {
+      gateSkipped = true;
     }
   }
 
@@ -661,6 +709,9 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
   if (agentFailed) {
     closing.push("One or more skill tasks failed validation; re-run `kanon` to resume only unfinished tasks.");
+  }
+  if (gateSkipped) {
+    closing.push("Run `./check.sh` when ready to verify repository gates.");
   }
   if (closing.length === 0) {
     closing.push("All layers are complete and verified.");

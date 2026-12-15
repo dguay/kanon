@@ -18,7 +18,14 @@ export const PYRAMID_LAYER_NAMES: Readonly<Record<PyramidLayer, string>> = {
 export type Ownership = "managed" | "merged" | "scaffold-once";
 export type ComponentMode = "cli" | "hybrid";
 export type SkillMode = "team-vendored" | "personal-global";
-export type SkillMirrorTarget = ".github/skills" | ".cursor/skills" | ".claude/skills";
+export const SKILL_MIRROR_TARGETS = [
+  ".github/skills",
+  ".cursor/skills",
+  ".claude/skills",
+  ".gemini/skills",
+  ".codex/skills",
+] as const;
+export type SkillMirrorTarget = (typeof SKILL_MIRROR_TARGETS)[number];
 export type MirrorStrategy = "symlink" | "copy";
 export type PackageManager = "pnpm" | "npm" | "yarn" | "bun";
 export type StackId = "typescript" | "python";

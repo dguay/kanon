@@ -3,7 +3,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { z } from "zod";
 import { getGitHead } from "./manifest.js";
-import type { DetectedPackageJson, PackageManager, RepoFacts, StackId } from "./types.js";
+import {
+  SKILL_MIRROR_TARGETS,
+  type DetectedPackageJson,
+  type PackageManager,
+  type RepoFacts,
+  type StackId,
+} from "./types.js";
 
 const packageJsonSchema = z.object({
   name: z.string().optional(),
@@ -41,7 +47,7 @@ const PROBED_FILES = [
   "mise.toml",
 ] as const;
 
-const SKILL_DIRS = [".agents/skills", ".github/skills", ".cursor/skills", ".claude/skills"] as const;
+const SKILL_DIRS = [".agents/skills", ...SKILL_MIRROR_TARGETS] as const;
 
 function readPackageJson(rootDir: string): DetectedPackageJson | undefined {
   const pkgPath = resolve(rootDir, "package.json");
