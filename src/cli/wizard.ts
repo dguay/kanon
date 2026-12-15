@@ -396,6 +396,11 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     (id) => available.find((d) => d.id === id)?.mode === "hybrid",
   );
 
+  const needsAgentForUpdate =
+    action === "update" &&
+    manifest?.agent?.runner === "manual" &&
+    ((baselineAgentPlan?.pending.length ?? 0) > 0 || (baselineAgentPlan?.stale.length ?? 0) > 0);
+
   let agentConfig: AgentRunnerConfig | undefined = manifest?.agent;
   if (opts.noAgent) {
     agentConfig = { runner: "manual" };
@@ -404,8 +409,13 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       runner: opts.agentOverride,
       ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
     };
-  } else if (hasHybridSelected && (manifest?.agent === undefined || reconfigureSettings)) {
-    const defaultRunner = manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners);
+  } else if (
+    hasHybridSelected &&
+    (manifest?.agent === undefined || reconfigureSettings || needsAgentForUpdate)
+  ) {
+    const defaultRunner = needsAgentForUpdate
+      ? pickDefaultAgentRunner(detectedRunners)
+      : (manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners));
     const availableOptions = detectedRunners
       .filter((r) => r.available)
       .map((r) => ({
@@ -527,14 +537,22 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     templatesDir,
   });
 
+  const agentChanged =
+    manifest !== undefined &&
+    agentConfig !== undefined &&
+    (manifest.agent === undefined ||
+      agentConfig.runner !== manifest.agent.runner ||
+      agentConfig.model !== manifest.agent.model);
+
   const hasDeterministicChanges =
     plan.counts.create > 0 ||
     plan.counts.upgrade > 0 ||
     plan.counts.patch > 0 ||
     plan.counts.conflict > 0 ||
-    plan.operations.some((op) => op.kind === "install-packages" || op.kind === "mirror-skills") ||
+    (!opts.skipInstall && plan.operations.some((op) => op.kind === "install-packages")) ||
     manifest === undefined ||
-    reconfigureSettings;
+    reconfigureSettings ||
+    agentChanged;
 
   const executableRunner =
     !opts.noAgent && agentConfig !== undefined && isExecutableAgentRunner(agentConfig.runner)
@@ -571,6 +589,13 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
 
   if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
+    const remainingTasks = plan.counts.queueAgent + (syncStaleSkills ? plan.counts.staleAgent : 0);
+    if (remainingTasks > 0) {
+      ui.outro(
+        `No files to write. ${remainingTasks} repo-specific skill task(s) remain queued; run \`/kanon-bootstrap\` in your agent or re-run \`kanon --agent <cli>\`.`,
+      );
+      return 0;
+    }
     ui.outro("Everything is already up to date.");
     return 0;
   }
@@ -646,17 +671,27 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     agentFailed = !summary.allSucceeded;
   }
 
-  // 8. Phase 3: Final gate check (./check.sh)
+  // 8. Phase 3: Optional repository gate check (./check.sh)
   let gateFailed = false;
+  let gateSkipped = false;
   const checkScript = resolve(facts.rootDir, "check.sh");
   if (!opts.skipCheck && !opts.skipInstall && existsSync(checkScript)) {
-    ui.logStep("Running repository gate (./check.sh)");
-    try {
-      execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
-      ui.logSuccess("Repository gate passed (./check.sh)");
-    } catch {
-      ui.logError("Repository gate failed (./check.sh). Review output above.");
-      gateFailed = true;
+    const runGate = await ui.confirm({
+      message:
+        "Run repository gate (./check.sh) now? (Existing repos may have pre-existing lint or type errors)",
+      initialValue: false,
+    });
+    if (runGate) {
+      ui.logStep("Running repository gate (./check.sh)");
+      try {
+        execFileSync(checkScript, [], { cwd: facts.rootDir, stdio: "inherit" });
+        ui.logSuccess("Repository gate passed (./check.sh)");
+      } catch {
+        ui.logError("Repository gate failed (./check.sh). Review output above.");
+        gateFailed = true;
+      }
+    } else {
+      gateSkipped = true;
     }
   }
 
@@ -674,6 +709,9 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
   if (agentFailed) {
     closing.push("One or more skill tasks failed validation; re-run `kanon` to resume only unfinished tasks.");
+  }
+  if (gateSkipped) {
+    closing.push("Run `./check.sh` when ready to verify repository gates.");
   }
   if (closing.length === 0) {
     closing.push("All layers are complete and verified.");

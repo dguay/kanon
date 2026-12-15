@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -183,5 +183,80 @@ Check env vars and inspect structured logs cleanly.
     expect(readFileSync(join(repo, ".agents/skills/verify-auto-app/SKILL.md"), "utf8")).toContain(
       "name: verify-auto-app",
     );
+  });
+
+  it("keeps ./check.sh opt-in on existing repos and prompts for an agent when manual mode has pending skills", async () => {
+    const repo = createGitRepo();
+    const checkPath = join(repo, "check.sh");
+    writeFileSync(checkPath, "#!/bin/sh\nexit 1\n");
+    chmodSync(checkPath, 0o755);
+
+    // 1. Fresh install with only zero-package components + manual agent:
+    //    ./check.sh prompt defaults to false so pre-existing lint/type errors do not block setup.
+    const seenGateInitials: Array<boolean | undefined> = [];
+    const installCode = await runCli(["--cwd", repo, "--no-agent"], {
+      prompts: createScriptedPrompts({
+        multiselect: (msg) =>
+          msg.includes("Poteto Pyramid") ? ["domain-model", "agents-md-minimal"] : [],
+        confirm: (msg, initial) => {
+          if (msg.includes("./check.sh")) {
+            seenGateInitials.push(initial);
+          }
+          return initial ?? true;
+        },
+      }),
+    });
+    expect(installCode).toBe(0);
+    expect(seenGateInitials).toEqual([false]);
+    expect(loadManifest(repo)?.agent?.runner).toBe("manual");
+
+    // 2. Re-running with "update" while agent is "manual" re-prompts for an agent CLI;
+    //    keeping "manual" exits cleanly with /kanon-bootstrap guidance and never runs ./check.sh.
+    let promptedForAgent = false;
+    let promptedForGate = false;
+    const outros: string[] = [];
+    const baseManualPrompts = createScriptedPrompts({
+      select: (msg, initial) => {
+        if (msg.includes("Which agent CLI")) {
+          promptedForAgent = true;
+          return "manual";
+        }
+        return initial ?? "update";
+      },
+      confirm: (msg, initial) => {
+        if (msg.includes("./check.sh")) {
+          promptedForGate = true;
+        }
+        return initial ?? true;
+      },
+    });
+    const manualSyncCode = await runCli(["--cwd", repo], {
+      prompts: {
+        ...baseManualPrompts,
+        outro: (msg) => {
+          outros.push(msg);
+        },
+      },
+    });
+    expect(manualSyncCode).toBe(0);
+    expect(promptedForAgent).toBe(true);
+    expect(promptedForGate).toBe(false);
+    expect(outros.join("\n")).toContain("/kanon-bootstrap");
+
+    // 3. Running with an agent completes the pending skill, and opting into ./check.sh reports its failure.
+    const optedInCode = await runCli(["--cwd", repo, "--agent", "claude"], {
+      prompts: createScriptedPrompts({
+        confirm: (msg, initial) => (msg.includes("./check.sh") ? true : (initial ?? true)),
+      }),
+      spawnAgent: () => {
+        writeFileSync(
+          join(repo, "GLOSSARY.md"),
+          "# Glossary\n\n## Task\n\nOne unit of work executed by the auto-app CLI.\n",
+        );
+        return Promise.resolve({ exitCode: 0 });
+      },
+    });
+    expect(optedInCode).toBe(1);
+    expect(buildAgentPlan(repo, loadManifest(repo)!).pending).toEqual([]);
   });
 });
