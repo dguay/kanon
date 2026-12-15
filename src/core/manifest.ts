@@ -39,6 +39,12 @@ const trackedFileRecordSchema = z.object({
   executable: z.boolean().optional(),
 });
 
+const staticConfigMergeSchema = z.object({
+  target: z.string().min(1),
+  references: z.array(z.string().min(1)).min(1),
+  snippet: z.string(),
+});
+
 const agentTaskRecordSchema = z.object({
   generatorSkill: z.string().min(1),
   maintainSkill: z.string().min(1).optional(),
@@ -51,6 +57,7 @@ const agentTaskRecordSchema = z.object({
   syncCommit: z.string().min(7).optional(),
   completedAt: z.string().optional(),
   note: z.string().optional(),
+  merge: staticConfigMergeSchema.optional(),
 });
 
 const brownfieldRecordSchema = z.object({
@@ -147,6 +154,15 @@ function normalizeComponentRecord(
               ? { completedAt: raw.agentTask.completedAt }
               : {}),
             ...(raw.agentTask.note !== undefined ? { note: raw.agentTask.note } : {}),
+            ...(raw.agentTask.merge !== undefined
+              ? {
+                  merge: {
+                    target: raw.agentTask.merge.target,
+                    references: raw.agentTask.merge.references,
+                    snippet: raw.agentTask.merge.snippet,
+                  },
+                }
+              : {}),
           },
         }
       : {}),

@@ -221,6 +221,20 @@ export interface BrownfieldDetectContext {
   readonly templatesDir: string;
 }
 
+/**
+ * Static-config merge task (Merge/wire preset): wire kanon's managed `.kanon/...` preset(s) into a repository's
+ * existing config file without replacing it. Reused by every static Component that offers Merge/wire preset; the
+ * deterministic validator passes only when `target` references every entry of `references` as a string literal.
+ */
+export interface StaticConfigMergeSpec {
+  /** Repo-relative path of the existing config file that must import/extend the preset(s), e.g. `eslint.config.mjs`. */
+  readonly target: string;
+  /** Exact module specifiers the target must reference, e.g. `./.kanon/eslint.base.mjs`. */
+  readonly references: readonly string[];
+  /** Copy-paste import/extend snippet shown to users who wire the preset by hand. */
+  readonly snippet: string;
+}
+
 export interface AgentTaskSpec {
   readonly generatorSkill: string;
   readonly maintainSkill: string | undefined;
@@ -229,6 +243,8 @@ export interface AgentTaskSpec {
   readonly defaultCoveredPaths: readonly string[];
   readonly summary: string;
   readonly proofStandard: string;
+  /** Present for static-config merge tasks; absent for Hybrid skill/artifact generation tasks. */
+  readonly merge?: StaticConfigMergeSpec;
 }
 
 export interface ComponentBlueprint {
@@ -284,6 +300,7 @@ export interface AgentTaskRecord {
   readonly syncCommit?: string;
   readonly completedAt?: string;
   readonly note?: string;
+  readonly merge?: StaticConfigMergeSpec;
 }
 
 export interface InstalledComponentRecord {

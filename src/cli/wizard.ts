@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import * as p from "@clack/prompts";
 import pc from "picocolors";
-import { buildAgentPlan } from "../core/agent-bridge.js";
+import { autoCompleteWiredMergeTasks, buildAgentPlan, type AgentTaskItem } from "../core/agent-bridge.js";
 import {
   detectAgentRunners,
   isExecutableAgentRunner,
@@ -36,7 +36,7 @@ import {
 } from "../core/types.js";
 import { COMPONENT_REGISTRY, getComponentsForFacts } from "../registry/index.js";
 import { getStackAdapter } from "../stacks/index.js";
-import { formatAutomatedSummary, formatPlan } from "./render.js";
+import { formatAutomatedSummary, formatMergeSnippets, formatPlan } from "./render.js";
 
 export interface SelectOption<T> {
   readonly value: T;
@@ -305,6 +305,17 @@ async function promptMirrorConflicts(
   return choices;
 }
 
+const MERGE_SNIPPET_TITLE = "Wire kanon presets into your existing config";
+
+/** Pending static-config merge tasks as recorded in `.kanon.json` right now. */
+function pendingMergeTasks(rootDir: string): readonly AgentTaskItem[] {
+  const current = loadManifest(rootDir);
+  if (current === undefined) {
+    return [];
+  }
+  return buildAgentPlan(rootDir, current).pending.filter((task) => task.merge !== undefined);
+}
+
 interface WizardOptions {
   readonly cwd: string;
   readonly dryRun: boolean;
@@ -321,6 +332,8 @@ interface WizardOptions {
 export async function runWizard(opts: WizardOptions): Promise<number> {
   const ui = opts.prompts ?? createClackPrompts();
   const facts = inspectRepo(opts.cwd);
+  // Existing configs the user already wired by hand close their pending merge task with no prompt and no agent run.
+  const autoWired = opts.dryRun ? [] : autoCompleteWiredMergeTasks(facts.rootDir);
   const manifest = loadManifest(facts.rootDir);
   const templatesDir = resolveTemplatesDir();
   const available = getComponentsForFacts(facts);
@@ -333,6 +346,9 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       ? `kanon: ${facts.packageName} (existing setup v${manifest.kanonVersion})${dryRunTag}`
       : `kanon: set up ${facts.packageName} (${facts.stacks.join(", ")}, ${facts.packageManager})${dryRunTag}`,
   );
+  if (autoWired.length > 0) {
+    ui.logSuccess(`Detected kanon preset wiring in existing config; marked ${autoWired.join(", ")} merge task completed.`);
+  }
 
   const installedIds = new Set<ComponentId>(
     available.filter((d) => manifest?.components[d.id] !== undefined).map((d) => d.id),
@@ -534,64 +550,6 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     selectedComponents = [...picked];
   }
 
-  // 3. Automated agent CLI runner selection
-  const hasHybridSelected = selectedComponents.some(
-    (id) => available.find((d) => d.id === id)?.mode === "hybrid",
-  );
-
-  const needsAgentForUpdate =
-    action === "update" &&
-    manifest?.agent?.runner === "manual" &&
-    ((baselineAgentPlan?.pending.length ?? 0) > 0 || (baselineAgentPlan?.stale.length ?? 0) > 0);
-
-  let agentConfig: AgentRunnerConfig | undefined = manifest?.agent;
-  if (opts.noAgent) {
-    agentConfig = { runner: "manual" };
-  } else if (opts.agentOverride !== undefined) {
-    agentConfig = {
-      runner: opts.agentOverride,
-      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
-    };
-  } else if (
-    hasHybridSelected &&
-    (manifest?.agent === undefined || reconfigureSettings || needsAgentForUpdate)
-  ) {
-    const defaultRunner = needsAgentForUpdate
-      ? pickDefaultAgentRunner(detectedRunners)
-      : (manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners));
-    const availableOptions = detectedRunners
-      .filter((r) => r.available)
-      .map((r) => ({
-        value: r.id,
-        label: `${r.id} (${r.version ?? "installed"})`,
-        hint: "Runs automatically at the end of this wizard",
-      }));
-
-    const chosenRunner = await ui.select<AgentRunnerId>({
-      message:
-        "Which agent CLI should generate the repo-specific skills (verify-<app>, debug-<app>, domain-model)?",
-      initialValue: defaultRunner,
-      options: [
-        ...availableOptions,
-        {
-          value: "manual",
-          label: "None, I will run /kanon-bootstrap myself",
-          hint: "Save tasks to .kanon.json without running an agent now",
-        },
-      ],
-    });
-
-    agentConfig = {
-      runner: chosenRunner,
-      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
-    };
-  } else if (agentConfig !== undefined && opts.modelOverride !== undefined) {
-    agentConfig = {
-      ...agentConfig,
-      model: opts.modelOverride,
-    };
-  }
-
   // 4. Minimal repo-specific options for newly selected components (or when changing settings)
   const optionsByComponent = new Map<ComponentId, Record<string, unknown>>();
   const needsConfig = (id: ComponentId): boolean =>
@@ -684,6 +642,69 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     brownfieldChoices.set(id, await promptBrownfield(ui, id, detection, prevRecord?.brownfield?.resolution));
   }
 
+  // 4c. Automated agent CLI runner selection (asked after brownfield answers: Merge/wire preset queues an agent task)
+  const hasHybridSelected = selectedComponents.some(
+    (id) => available.find((d) => d.id === id)?.mode === "hybrid",
+  );
+  const hasMergeTask =
+    [...brownfieldChoices.values()].some((choice) => choice.resolution === "merge") ||
+    (baselineAgentPlan?.pending.some((task) => task.merge !== undefined) ?? false);
+  const hasAgentWork = hasHybridSelected || hasMergeTask;
+
+  const needsAgentForUpdate =
+    action === "update" &&
+    manifest?.agent?.runner === "manual" &&
+    ((baselineAgentPlan?.pending.length ?? 0) > 0 || (baselineAgentPlan?.stale.length ?? 0) > 0);
+
+  let agentConfig: AgentRunnerConfig | undefined = manifest?.agent;
+  if (opts.noAgent) {
+    agentConfig = { runner: "manual" };
+  } else if (opts.agentOverride !== undefined) {
+    agentConfig = {
+      runner: opts.agentOverride,
+      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+    };
+  } else if (
+    hasAgentWork &&
+    (manifest?.agent === undefined || reconfigureSettings || needsAgentForUpdate)
+  ) {
+    const defaultRunner = needsAgentForUpdate
+      ? pickDefaultAgentRunner(detectedRunners)
+      : (manifest?.agent?.runner ?? pickDefaultAgentRunner(detectedRunners));
+    const availableOptions = detectedRunners
+      .filter((r) => r.available)
+      .map((r) => ({
+        value: r.id,
+        label: `${r.id} (${r.version ?? "installed"})`,
+        hint: "Runs automatically at the end of this wizard",
+      }));
+
+    const chosenRunner = await ui.select<AgentRunnerId>({
+      message: hasHybridSelected
+        ? "Which agent CLI should generate the repo-specific skills (verify-<app>, debug-<app>, domain-model)?"
+        : "Which agent CLI should wire kanon presets into your existing config?",
+      initialValue: defaultRunner,
+      options: [
+        ...availableOptions,
+        {
+          value: "manual",
+          label: "None, I will run /kanon-bootstrap myself",
+          hint: "Save tasks to .kanon.json without running an agent now",
+        },
+      ],
+    });
+
+    agentConfig = {
+      runner: chosenRunner,
+      ...(opts.modelOverride !== undefined ? { model: opts.modelOverride } : {}),
+    };
+  } else if (agentConfig !== undefined && opts.modelOverride !== undefined) {
+    agentConfig = {
+      ...agentConfig,
+      model: opts.modelOverride,
+    };
+  }
+
   // 5. Compute and display plan
   const planWith = (mirrorChoices: ReadonlyMap<string, MirrorConflictResolution>) =>
     computePlan({
@@ -763,9 +784,13 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
 
   if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
     const remainingTasks = plan.counts.queueAgent + (syncStaleSkills ? plan.counts.staleAgent : 0);
+    const pendingMerges = pendingMergeTasks(facts.rootDir);
+    if (pendingMerges.length > 0) {
+      ui.note(formatMergeSnippets(pendingMerges), MERGE_SNIPPET_TITLE);
+    }
     if (remainingTasks > 0) {
       ui.outro(
-        `No files to write. ${remainingTasks} repo-specific skill task(s) remain queued; run \`/kanon-bootstrap\` in your agent or re-run \`kanon --agent <cli>\`.`,
+        `No files to write. ${remainingTasks} agent task(s) remain queued; run \`/kanon-bootstrap\` in your agent or re-run \`kanon --agent <cli>\`.`,
       );
       return 0;
     }
@@ -814,6 +839,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     writtenCount = result.writtenFiles.length;
     backupFiles = result.backupFiles;
     promotedSkills = result.promotedSkills;
+    // A config that already referenced the preset before this run needs no agent: close its merge task right away.
+    autoCompleteWiredMergeTasks(facts.rootDir);
   }
 
   // 7. Phase 2: Automated agent execution (per-task validation + retry + syncCommit checkpointing)
@@ -844,9 +871,19 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
         }
       },
     });
-    ui.note(formatAutomatedSummary(summary), "Automated Skill Generation");
+    ui.note(formatAutomatedSummary(summary), "Automated Agent Tasks");
     agentFailed = !summary.allSucceeded;
   }
+
+  // Merge tasks still pending (manual / --no-agent mode, or a failed agent run) stay queued for /kanon-bootstrap;
+  // print the exact snippet for users who prefer wiring the preset by hand.
+  const pendingMerges = pendingMergeTasks(facts.rootDir);
+  if (pendingMerges.length > 0) {
+    ui.note(formatMergeSnippets(pendingMerges), MERGE_SNIPPET_TITLE);
+  }
+  const queuedSkillTasks = plan.operations.filter(
+    (op) => op.kind === "queue-agent" && op.task.merge === undefined,
+  ).length;
 
   // 8. Phase 3: Optional repository gate check (./check.sh)
   let gateFailed = false;
@@ -876,9 +913,14 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   if (writtenCount > 0) {
     closing.push(`Updated ${writtenCount} file(s) and .kanon.json.`);
   }
-  if (agentRunnerToRun === undefined && plan.counts.queueAgent > 0) {
+  if (agentRunnerToRun === undefined && queuedSkillTasks > 0) {
     closing.push(
-      `Queued ${plan.counts.queueAgent} repo-specific skill task(s); re-run \`kanon\` or \`/kanon-bootstrap\` when ready.`,
+      `Queued ${queuedSkillTasks} repo-specific skill task(s); re-run \`kanon\` or \`/kanon-bootstrap\` when ready.`,
+    );
+  }
+  if (pendingMerges.length > 0) {
+    closing.push(
+      `Queued ${pendingMerges.length} config merge task(s) (${pendingMerges.map((t) => t.merge?.target ?? t.componentId).join(", ")}) for \`/kanon-bootstrap\`; paste the snippet above to wire it by hand.`,
     );
   }
   if (promotedSkills.length > 0) {
@@ -893,7 +935,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     closing.push("Some conflicts were skipped and left untouched; re-run `kanon` to resolve them.");
   }
   if (agentFailed) {
-    closing.push("One or more skill tasks failed validation; re-run `kanon` to resume only unfinished tasks.");
+    closing.push("One or more agent tasks failed validation; re-run `kanon` to resume only unfinished tasks.");
   }
   if (gateSkipped) {
     closing.push("Run `./check.sh` when ready to verify repository gates.");

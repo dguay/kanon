@@ -1,9 +1,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { buildAgentPlan, completeAgentTask, type AgentTaskItem } from "./agent-bridge.js";
+import {
+  buildAgentPlan,
+  completeAgentTask,
+  validateMergeTarget,
+  type AgentTaskItem,
+} from "./agent-bridge.js";
 import { loadManifest } from "./manifest.js";
-import type { AgentRunnerId, ComponentId, RepoFacts } from "./types.js";
+import type { AgentRunnerId, ComponentId, RepoFacts, StaticConfigMergeSpec } from "./types.js";
 
 export type ExecutableAgentRunner = Exclude<AgentRunnerId, "manual">;
 
@@ -42,6 +47,7 @@ export interface ArtifactValidationResult {
 export interface AutomatedTaskOutcome {
   readonly componentId: ComponentId;
   readonly kind: "pending" | "stale";
+  readonly type: AgentTaskItem["type"];
   readonly skill: string;
   readonly status: "completed" | "failed";
   readonly attempts: number;
@@ -171,12 +177,61 @@ export function buildAgentCommand(
   }
 }
 
+function retrySection(retryErrors: readonly string[] | undefined): readonly string[] {
+  if (retryErrors === undefined || retryErrors.length === 0) {
+    return [];
+  }
+  return [
+    "",
+    "## Previous Attempt Failed Deterministic Validation (Fix All Issues Below)",
+    ...retryErrors.map((e) => `- ${e}`),
+  ];
+}
+
+/** Focused prompt for a static-config merge task: edit one existing config to wire kanon's preset(s) in. */
+function buildMergePrompt(
+  facts: RepoFacts,
+  task: AgentTaskItem,
+  merge: StaticConfigMergeSpec,
+  retryErrors: readonly string[] | undefined,
+): string {
+  const refs = merge.references.map((ref) => `"${ref}"`).join(", ");
+  return [
+    `You are executing an automated kanon static-config merge task for repository "${facts.packageName}".`,
+    "",
+    "## Task Specification",
+    `- Component: ${task.componentId}`,
+    "- Mode: static-config merge (wire kanon preset into an existing config)",
+    `- Goal: ${task.summary}`,
+    `- Proof standard: ${task.proofStandard}`,
+    `- The only file you may edit: ${merge.target}`,
+    `- Required preset module specifier(s), verbatim: ${refs}`,
+    "",
+    "## Strict Rules",
+    `1. Edit ${merge.target} in place. Do not create a second config file, and do not delete or rename ${merge.target}.`,
+    `2. Import or extend every required preset using exactly the specifier(s) ${refs}; kanon validates this deterministically.`,
+    "3. Apply the kanon preset(s) first and keep every existing repo rule, plugin, ignore, and override after them, unchanged.",
+    "4. Do not edit the managed .kanon/ preset files; they are owned and upgraded by kanon.",
+    "5. Do NOT edit .kanon.json directly; kanon validates your edit and stamps .kanon.json automatically after you finish.",
+    "",
+    "## Reference Snippet (adapt to the existing config's structure)",
+    "```js",
+    merge.snippet.trimEnd(),
+    "```",
+    ...retrySection(retryErrors),
+  ].join("\n");
+}
+
 export function buildTaskPrompt(
   rootDir: string,
   facts: RepoFacts,
   task: AgentTaskItem,
   retryErrors?: readonly string[],
 ): string {
+  if (task.merge !== undefined) {
+    return buildMergePrompt(facts, task, task.merge, retryErrors);
+  }
+
   const absSkillPath = resolve(rootDir, task.skillPath);
   const skillText = existsSync(absSkillPath)
     ? readFileSync(absSkillPath, "utf8").trim()
@@ -213,13 +268,7 @@ export function buildTaskPrompt(
     skillText,
   ];
 
-  if (retryErrors !== undefined && retryErrors.length > 0) {
-    sections.push(
-      "",
-      "## Previous Attempt Failed Deterministic Validation (Fix All Issues Below)",
-      ...retryErrors.map((e) => `- ${e}`),
-    );
-  }
+  sections.push(...retrySection(retryErrors));
 
   return sections.join("\n");
 }
@@ -228,6 +277,10 @@ export function validateTaskArtifacts(
   rootDir: string,
   task: AgentTaskItem,
 ): ArtifactValidationResult {
+  if (task.merge !== undefined) {
+    return validateMergeTarget(rootDir, task.merge);
+  }
+
   const errors: string[] = [];
 
   for (const relPath of task.expectedPaths) {
@@ -369,6 +422,7 @@ export async function runAutomatedAgentTasks(
     const outcome: AutomatedTaskOutcome = {
       componentId: task.componentId,
       kind: task.kind,
+      type: task.type,
       skill: task.skill,
       status: completed ? "completed" : "failed",
       attempts,

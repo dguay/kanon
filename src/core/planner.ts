@@ -438,9 +438,14 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
 
     // 6. Hybrid agent task queueing & staleness check
     let nextAgentTask: AgentTaskRecord | undefined = prevComponent?.agentTask;
+    if (blueprint.agentTask === undefined && nextAgentTask?.merge !== undefined) {
+      // The Component no longer asks for Merge/wire preset (e.g. switched to adopt or replace): drop the merge task.
+      nextAgentTask = undefined;
+    }
     if (blueprint.agentTask !== undefined) {
       const spec = blueprint.agentTask;
       const prevTask = prevComponent?.agentTask;
+      const mergeField = spec.merge !== undefined ? { merge: spec.merge } : {};
       if (prevTask === undefined) {
         const queued: AgentTaskRecord = {
           generatorSkill: spec.generatorSkill,
@@ -451,6 +456,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           coveredPaths: spec.defaultCoveredPaths,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = queued;
         operations.push({
@@ -469,6 +475,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           expectedPaths: spec.expectedPaths,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = updatedPending;
         operations.push({
@@ -485,6 +492,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           templateVersion: spec.templateVersion,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = upgradedTask;
         operations.push({

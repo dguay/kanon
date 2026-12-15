@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { parseSemverMajor } from "../../core/inspector.js";
+import { staticConfigMergeTask } from "../../core/static-config-merge.js";
 import { loadTemplateFile } from "../../core/templates.js";
 import type {
   BrownfieldDetection,
@@ -40,6 +41,50 @@ function withMajorUpgrades(packages: readonly PackageSpec[], facts: RepoFacts): 
       ? { ...pkg, forceInstall: true }
       : pkg;
   });
+}
+
+const BASE_PRESET_SPECIFIER = "./.kanon/eslint.base.mjs";
+const REACT_PRESET_SPECIFIER = "./.kanon/eslint.react.mjs";
+const MERGE_TASK_VERSION = 1;
+
+/** ESLint's own flat config lookup order, so the merge task targets the file ESLint actually loads. */
+const FLAT_CONFIG_PRECEDENCE = [
+  "eslint.config.js",
+  "eslint.config.mjs",
+  "eslint.config.cjs",
+  "eslint.config.ts",
+  "eslint.config.mts",
+  "eslint.config.cts",
+];
+
+function pickFlatConfigTarget(paths: readonly string[]): string | undefined {
+  return FLAT_CONFIG_PRECEDENCE.find((candidate) => paths.includes(candidate)) ?? paths[0];
+}
+
+/** Exact copy-paste snippet that wires the kanon presets into an existing flat config. */
+function eslintMergeSnippet(target: string, options: LintRulesOptions): string {
+  const commonJs = target.endsWith(".cjs");
+  const importLine = (name: string, specifier: string): string =>
+    commonJs ? `const { ${name} } = require("${specifier}");` : `import { ${name} } from "${specifier}";`;
+  const imports = [importLine("createKanonEslintConfig", BASE_PRESET_SPECIFIER)];
+  const entries = [`  ...createKanonEslintConfig({ browser: ${options.react ? "true" : "false"} }),`];
+  if (options.react) {
+    imports.push(importLine("createKanonReactEslintConfig", REACT_PRESET_SPECIFIER));
+    entries.push(
+      `  ...createKanonReactEslintConfig({ allowUseEffectPaths: ${JSON.stringify(options.allowUseEffectPaths)} }),`,
+    );
+  }
+  return [
+    `// 1. Add at the top of ${target}:`,
+    ...imports,
+    "",
+    "// 2. Spread the kanon presets first in your exported config array, keeping your existing entries after them:",
+    commonJs ? "module.exports = [" : "export default [",
+    ...entries,
+    "  // ...your existing config entries (rules, plugins, ignores, overrides) stay here unchanged",
+    "];",
+    "",
+  ].join("\n");
 }
 
 function detectExistingLinter(facts: RepoFacts, templatesDir: string): BrownfieldDetection | undefined {
@@ -147,6 +192,8 @@ export default [
     }
 
     // Merge/wire leaves the existing flat config untouched; a second eslint.config.* would shadow or duplicate it.
+    // Wiring the presets into that config is queued as a static-config merge Agent Task instead.
+    const mergeTarget = resolution === "merge" ? pickFlatConfigTarget(ctx.brownfield?.paths ?? []) : undefined;
     if (resolution !== "merge") {
       files.push({
         path: "eslint.config.mjs",
@@ -157,6 +204,17 @@ export default [
 
     return {
       files,
+      ...(mergeTarget !== undefined
+        ? {
+            agentTask: staticConfigMergeTask({
+              target: mergeTarget,
+              references: ctx.options.react ? [BASE_PRESET_SPECIFIER, REACT_PRESET_SPECIFIER] : [BASE_PRESET_SPECIFIER],
+              snippet: eslintMergeSnippet(mergeTarget, ctx.options),
+              toolLabel: "ESLint flat config",
+              templateVersion: MERGE_TASK_VERSION,
+            }),
+          }
+        : {}),
       jsonPatches: [
         {
           path: "package.json",
