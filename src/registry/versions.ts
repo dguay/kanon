@@ -5,7 +5,7 @@ import type { PackageSpec } from "../core/types.js";
 
 const versionsMapSchema = z.record(z.string().min(1), z.string().min(1));
 
-type PresetPackageName =
+export type PresetPackageName =
   | "@antithesishq/bombadil"
   | "@ast-grep/cli"
   | "@eslint-react/eslint-plugin"

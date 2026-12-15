@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { loadTemplateFile } from "../../core/templates.js";
 import type { ComponentDefinition } from "../../core/types.js";
+import {
+  adoptionTask,
+  boundSkills,
+  detectExistingSkills,
+  isFormalVerificationSkill,
+} from "../brownfield-hybrid.js";
 
 const optionsSchema = z.object({
   areaName: z.string().min(1),
@@ -8,6 +14,10 @@ const optionsSchema = z.object({
 });
 
 type FormalVerificationOptions = z.infer<typeof optionsSchema>;
+
+/** Formal verification skill structure an audited skill must reach before its task completes. */
+const FORMAL_SECTIONS = ["Covered", "Bounds", "Rerun"] as const;
+const MAINTAIN_SKILL = "maintain-formal-verification-skill";
 
 export const formalVerificationComponent: ComponentDefinition<FormalVerificationOptions> = {
   id: "formal-verification",
@@ -18,6 +28,9 @@ export const formalVerificationComponent: ComponentDefinition<FormalVerification
   defaultSelected: false,
   templateVersion: 1,
   optionsSchema,
+  detectBrownfield(ctx) {
+    return detectExistingSkills(ctx.facts, "formal-verify-skill", isFormalVerificationSkill, MAINTAIN_SKILL);
+  },
   defaultOptions() {
     return {
       areaName: "core",
@@ -30,6 +43,32 @@ export const formalVerificationComponent: ComponentDefinition<FormalVerification
     const statechartSkill = loadTemplateFile(ctx.templatesDir, "skills/statechart/SKILL.md", {
       skillsDir: ctx.skills.canonicalDir,
     });
+    const statechartFile = {
+      path: `${ctx.skills.canonicalDir}/statechart/SKILL.md`,
+      ownership: "managed",
+      content: statechartSkill,
+    } as const;
+
+    const bound = boundSkills(ctx.brownfield);
+    if (bound !== undefined && ctx.brownfield !== undefined) {
+      // Existing formal skills keep their names, models, and toolchain; only the managed statechart helper is added.
+      const names = bound.map((skill) => skill.name);
+      return {
+        files: [statechartFile],
+        skillNames: ["statechart", ...names],
+        agentTask: adoptionTask({
+          resolution: ctx.brownfield.resolution === "audit" ? "audit" : "adopt",
+          names,
+          paths: bound.map((skill) => `${skill.path}/SKILL.md`),
+          requiredSections: FORMAL_SECTIONS,
+          maintainSkill: MAINTAIN_SKILL,
+          label: "formal verification skill(s)",
+          templateVersion: 1,
+          defaultCoveredPaths: ["src/**"],
+          proofStandard: `Each of ${names.join(", ")} reruns its checker on current code, fails on a scratch broken variant (reverted), and states covered files and bounds.`,
+        }),
+      };
+    }
 
     const formalReadme = `# Formal Verification
 
@@ -65,11 +104,7 @@ Run \`/kanon-bootstrap\` (or \`/create-formal-verification-skill\`) to populate 
           ownership: "scaffold-once",
           content: draftVerifySkill,
         },
-        {
-          path: `${ctx.skills.canonicalDir}/statechart/SKILL.md`,
-          ownership: "managed",
-          content: statechartSkill,
-        },
+        statechartFile,
       ],
       markerPatches: [
         {
@@ -83,7 +118,7 @@ Run \`/kanon-bootstrap\` (or \`/create-formal-verification-skill\`) to populate 
       skillNames: ["statechart", verifySkillName],
       agentTask: {
         generatorSkill: "create-formal-verification-skill",
-        maintainSkill: "maintain-formal-verification-skill",
+        maintainSkill: MAINTAIN_SKILL,
         templateVersion: 1,
         expectedPaths: [verifySkillPath, "verification/formal/README.md"],
         defaultCoveredPaths: ["src/**"],

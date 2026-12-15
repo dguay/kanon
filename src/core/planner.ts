@@ -1,6 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { backupPathFor, resolveBrownfield } from "./brownfield.js";
+import {
+  placeBoundSkills,
+  planAdoptedSkillMirrors,
+  restrictAdoptedMirrorConflicts,
+} from "./hybrid-adoption.js";
 import { countCommitsSince } from "./manifest.js";
+import { planMirrorConflicts } from "./mirror-conflicts.js";
+import { inspectMirrorPath } from "./patchers/mirror.js";
 import { applyJsonPatch } from "./patchers/json.js";
 import { applyMarkerPatch } from "./patchers/markers.js";
 import {
@@ -10,10 +18,14 @@ import {
   hashContent,
   type AgentRunnerConfig,
   type AgentTaskRecord,
+  type BrownfieldChoice,
+  type BrownfieldRecord,
   type ComponentDefinition,
   type ComponentId,
   type InstalledComponentRecord,
   type KanonManifest,
+  type MirrorConflictResolution,
+  type MirrorPathState,
   type PackageSpec,
   type PlannedOp,
   type ReconciliationPlan,
@@ -27,18 +39,24 @@ export interface PlanInput {
   readonly manifest: KanonManifest | undefined;
   readonly selectedComponents: readonly ComponentId[];
   readonly optionsByComponent: ReadonlyMap<ComponentId, Record<string, unknown>>;
+  /** Explicit brownfield resolutions (wizard answers). Omitted Components keep their recorded or default one. */
+  readonly brownfieldChoices?: ReadonlyMap<ComponentId, BrownfieldChoice>;
+  /** Explicit skill mirror conflict resolutions keyed by mirror target path (e.g. `.claude/skills/correct`). */
+  readonly mirrorChoices?: ReadonlyMap<string, MirrorConflictResolution>;
   readonly skills: SkillsConfig;
   readonly agent?: AgentRunnerConfig;
   readonly registry: readonly ComponentDefinition[];
   readonly templatesDir: string;
   readonly readDiskFile?: (relativePath: string) => string | undefined;
+  /** Read-only lstat-style view of a mirror path; defaults to inspecting the repository on disk. */
+  readonly readMirrorPath?: (relativePath: string) => MirrorPathState;
   readonly countDriftCommits?: (syncCommit: string, coveredPaths: readonly string[]) => number;
 }
 
 function defaultReadDiskFile(rootDir: string): (relativePath: string) => string | undefined {
   return (relativePath: string) => {
     const abs = resolve(rootDir, relativePath);
-    if (!existsSync(abs)) {
+    if (!existsSync(abs) || !statSync(abs).isFile()) {
       return undefined;
     }
     return readFileSync(abs, "utf8");
@@ -93,9 +111,43 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     ...Object.keys(input.facts.packageJson?.devDependencies ?? {}),
   ]);
 
-  for (const def of orderedDefs) {
+  const readMirrorPath =
+    input.readMirrorPath ?? ((relativePath: string) => inspectMirrorPath(input.facts.rootDir, relativePath));
+  const pathPresent = (relativePath: string): boolean =>
+    getCurrentContent(relativePath) !== undefined || readMirrorPath(relativePath).kind !== "missing";
+
+  // Brownfield decisions first: adopted skills found only in a mirror folder are placed (kept or promoted) before any
+  // Blueprint indexes their paths.
+  const resolvedBrownfield = orderedDefs.map((def) => {
+    const resolved = resolveBrownfield({
+      def,
+      facts: input.facts,
+      templatesDir: input.templatesDir,
+      prevRecord: input.manifest?.components[def.id],
+      choice: input.brownfieldChoices?.get(def.id),
+      ...(input.manifest !== undefined ? { manifest: input.manifest } : {}),
+    });
+    if (resolved === undefined) return undefined;
+    const record = placeBoundSkills(resolved.record, {
+      canonicalDir: input.skills.canonicalDir,
+      readPathState: readMirrorPath,
+      mirrorChoices: input.mirrorChoices,
+      previous: input.manifest?.mirrorConflicts,
+    });
+    return { ...resolved, record };
+  });
+  const allBrownfield = new Map<ComponentId, BrownfieldRecord>();
+  orderedDefs.forEach((def, index) => {
+    const record = resolvedBrownfield[index]?.record;
+    if (record !== undefined) allBrownfield.set(def.id, record);
+  });
+
+  // Blueprints are pure, so compute them all up front: skill mirror conflicts must be planned (and promotions modeled)
+  // before any canonical skill file is planned.
+  const prepared = orderedDefs.map((def, index) => {
     const options = resolvedOptions.get(def.id) ?? def.defaultOptions(input.facts);
     const prevComponent = input.manifest?.components[def.id];
+    const brownfield = resolvedBrownfield[index];
     const blueprint = def.planArtifacts({
       facts: input.facts,
       options,
@@ -103,7 +155,64 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       selectedComponents: selectedSet,
       allOptions: resolvedOptions,
       templatesDir: input.templatesDir,
+      allBrownfield,
+      ...(brownfield !== undefined ? { brownfield: brownfield.record } : {}),
     });
+    return { def, options, prevComponent, brownfield, blueprint };
+  });
+
+  // 0a. Skill mirror collisions (pure detection; resolved only by explicit or recorded decisions).
+  const skillOwners = new Map<string, ComponentId>();
+  for (const { def, blueprint } of prepared) {
+    for (const skillName of blueprint.skillNames ?? []) {
+      if (!skillOwners.has(skillName)) skillOwners.set(skillName, def.id);
+    }
+  }
+  for (const id of COMPONENT_IDS) {
+    if (selectedSet.has(id)) continue;
+    for (const skillName of input.manifest?.components[id]?.skillNames ?? []) {
+      if (!skillOwners.has(skillName)) skillOwners.set(skillName, id);
+    }
+  }
+  const mirrorPlan =
+    input.skills.mirrors.length > 0 && skillOwners.size > 0
+      ? planMirrorConflicts({
+          skills: input.skills,
+          skillOwners,
+          readPathState: readMirrorPath,
+          previous: input.manifest?.mirrorConflicts,
+          choices: input.mirrorChoices,
+        })
+      : undefined;
+  // 0b. Adopted skills found only in a mirror folder kanon does not mirror into: same Promote & link back flow.
+  const adoptedMirrors = planAdoptedSkillMirrors({
+    skills: input.skills,
+    records: allBrownfield,
+    canonicalDir: input.skills.canonicalDir,
+    readPathState: readMirrorPath,
+    mirrorChoices: input.mirrorChoices,
+    previous: input.manifest?.mirrorConflicts,
+  });
+  operations.push(
+    ...(mirrorPlan?.operations ?? []).map((op) => restrictAdoptedMirrorConflicts(op, adoptedMirrors.origins)),
+    ...adoptedMirrors.operations.map((op) => restrictAdoptedMirrorConflicts(op, adoptedMirrors.origins)),
+  );
+  {
+    const promotions = new Map([...(mirrorPlan?.promotions ?? []), ...adoptedMirrors.promotions]);
+    // A promoted directory becomes the canonical skill: model its files so kanon's own writes surface as conflicts.
+    for (const [mirrorPath, canonicalPath] of promotions) {
+      for (const { blueprint } of prepared) {
+        for (const desired of blueprint.files) {
+          if (desired.path.startsWith(`${canonicalPath}/`)) {
+            const suffix = desired.path.slice(canonicalPath.length);
+            virtualFileContents.set(desired.path, readDisk(`${mirrorPath}${suffix}`));
+          }
+        }
+      }
+    }
+  }
+
+  for (const { def, options, prevComponent, brownfield, blueprint } of prepared) {
 
     const trackedFiles: Record<string, TrackedFileRecord> = {
       ...(prevComponent?.files ?? {}),
@@ -111,6 +220,67 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     const ownedJsonKeys: Record<string, readonly string[]> = {
       ...(prevComponent?.ownedJsonKeys ?? {}),
     };
+
+    // 0. Brownfield: surface adoption and move replaced configs aside before kanon scaffolds its own.
+    let nextBrownfield: BrownfieldRecord | undefined = brownfield?.record;
+    if (brownfield !== undefined) {
+      const { record } = brownfield;
+      const prevResolution = prevComponent?.brownfield?.resolution;
+      const previouslyAdopted = new Set(
+        prevResolution !== undefined && prevResolution !== "replace" && prevResolution !== "merge"
+          ? prevComponent?.brownfield?.paths
+          : [],
+      );
+      if (record.resolution === "adopt" || record.resolution === "audit" || record.resolution === "separate") {
+        const reason =
+          record.resolution === "audit"
+            ? "audit"
+            : record.resolution === "separate"
+              ? "kept-alongside"
+              : brownfield.fellBackFromMajorMismatch
+                ? "major-mismatch"
+                : "selected";
+        for (const adoptedPath of record.paths) {
+          if (!brownfield.fresh || previouslyAdopted.has(adoptedPath)) {
+            operations.push({ kind: "noop", componentId: def.id, path: adoptedPath, reason: "adopted" });
+          } else {
+            operations.push({ kind: "adopt", componentId: def.id, path: adoptedPath, tool: record.tool, reason });
+          }
+        }
+      } else if (record.resolution === "replace" && brownfield.fresh) {
+        const backups: string[] = [];
+        for (const replacedPath of record.paths) {
+          if (!pathPresent(replacedPath) || trackedFiles[replacedPath] !== undefined) {
+            continue;
+          }
+          const existing = getCurrentContent(replacedPath);
+          let attempt = 0;
+          while (pathPresent(backupPathFor(replacedPath, attempt))) {
+            attempt += 1;
+          }
+          const backupPath = backupPathFor(replacedPath, attempt);
+          operations.push({
+            kind: "replace",
+            componentId: def.id,
+            path: replacedPath,
+            backupPath,
+            tool: record.tool,
+          });
+          virtualFileContents.set(backupPath, existing);
+          virtualFileContents.set(replacedPath, undefined);
+          // A replaced skill directory: kanon's own files inside it are written fresh.
+          for (const desired of blueprint.files) {
+            if (desired.path.startsWith(`${replacedPath}/`)) virtualFileContents.set(desired.path, undefined);
+          }
+          backups.push(backupPath);
+        }
+        const keptBackups = backups.length > 0 ? backups : (prevComponent?.brownfield?.backups ?? []);
+        nextBrownfield = {
+          ...record,
+          ...(keptBackups.length > 0 ? { backups: keptBackups } : {}),
+        };
+      }
+    }
 
     // 1. Direct desired files (managed | scaffold-once)
     for (const desired of blueprint.files) {
@@ -302,7 +472,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
 
     // 4. Packages to install (deduped, skip already installed)
     for (const pkg of blueprint.packages ?? []) {
-      if (existingDeps.has(pkg.name)) {
+      if (existingDeps.has(pkg.name) && pkg.forceInstall !== true) {
         continue;
       }
       if (pkg.dev) {
@@ -319,10 +489,38 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
 
     // 6. Hybrid agent task queueing & staleness check
     let nextAgentTask: AgentTaskRecord | undefined = prevComponent?.agentTask;
+    if (blueprint.agentTask === undefined && nextAgentTask?.merge !== undefined) {
+      // The Component no longer asks for Merge/wire preset (e.g. switched to adopt or replace): drop the merge task.
+      nextAgentTask = undefined;
+    }
     if (blueprint.agentTask !== undefined) {
       const spec = blueprint.agentTask;
-      const prevTask = prevComponent?.agentTask;
-      if (prevTask === undefined) {
+      // A fresh Hybrid Adoption decision (first install or explicit reconfiguration, into or out of an adoption)
+      // restarts the task from scratch.
+      const restartForAdoption =
+        brownfield?.fresh === true && (spec.adoption !== undefined || prevComponent?.agentTask?.adoption !== undefined);
+      const prevTask = restartForAdoption ? undefined : prevComponent?.agentTask;
+      const mergeField = {
+        ...(spec.merge !== undefined ? { merge: spec.merge } : {}),
+        ...(spec.adoption !== undefined ? { adoption: spec.adoption } : {}),
+      };
+      if (prevTask === undefined && spec.adoption?.resolution === "adopt") {
+        // Adopt as-is: the existing artifact is already proven by the repository; stamp it at HEAD so Phase 2 skips it
+        // and later source drift flows through the regular syncCommit staleness path.
+        nextAgentTask = {
+          generatorSkill: spec.generatorSkill,
+          ...(spec.maintainSkill !== undefined ? { maintainSkill: spec.maintainSkill } : {}),
+          status: "completed",
+          templateVersion: spec.templateVersion,
+          expectedPaths: spec.expectedPaths,
+          coveredPaths: spec.defaultCoveredPaths,
+          summary: spec.summary,
+          proofStandard: spec.proofStandard,
+          ...(input.facts.gitHead !== undefined ? { syncCommit: input.facts.gitHead } : {}),
+          note: "Adopted as-is by kanon",
+          ...mergeField,
+        };
+      } else if (prevTask === undefined) {
         const queued: AgentTaskRecord = {
           generatorSkill: spec.generatorSkill,
           ...(spec.maintainSkill !== undefined ? { maintainSkill: spec.maintainSkill } : {}),
@@ -332,6 +530,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           coveredPaths: spec.defaultCoveredPaths,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = queued;
         operations.push({
@@ -350,6 +549,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           expectedPaths: spec.expectedPaths,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = updatedPending;
         operations.push({
@@ -366,6 +566,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
           templateVersion: spec.templateVersion,
           summary: spec.summary,
           proofStandard: spec.proofStandard,
+          ...mergeField,
         };
         nextAgentTask = upgradedTask;
         operations.push({
@@ -399,6 +600,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
         ? { skillNames: blueprint.skillNames }
         : {}),
       ...(nextAgentTask !== undefined ? { agentTask: nextAgentTask } : {}),
+      ...(nextBrownfield !== undefined ? { brownfield: nextBrownfield } : {}),
     };
   }
 
@@ -454,14 +656,33 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       mirrors: input.skills.mirrors,
       strategy: input.skills.mirrorStrategy,
       skillNames: [...allSkillNames].sort((a, b) => a.localeCompare(b)),
+      excluded: mirrorPlan?.excluded ?? [],
+      ownedCopies: mirrorPlan?.ownedCopies ?? [],
     });
   }
+  // Promoted adopted skills link back into the mirror folder they came from, even when it is not a configured mirror.
+  for (const [mirrorDir, skillNames] of adoptedMirrors.linkBack) {
+    operations.push({
+      kind: "mirror-skills",
+      canonicalDir: input.skills.canonicalDir,
+      mirrors: [mirrorDir],
+      strategy: input.skills.mirrorStrategy,
+      skillNames,
+      excluded: adoptedMirrors.excluded,
+      ownedCopies: adoptedMirrors.ownedCopies,
+    });
+  }
+  const mirrorConflictRecords = { ...(mirrorPlan?.records ?? {}), ...adoptedMirrors.records };
 
   const counts = {
     create: operations.filter((op) => op.kind === "create").length,
     upgrade: operations.filter((op) => op.kind === "upgrade").length,
     patch: operations.filter((op) => op.kind === "patch-json" || op.kind === "patch-marker").length,
     conflict: operations.filter((op) => op.kind === "conflict").length,
+    adopt: operations.filter((op) => op.kind === "adopt").length,
+    replace: operations.filter((op) => op.kind === "replace").length,
+    promote: operations.filter((op) => op.kind === "promote-skill").length,
+    mirrorConflict: operations.filter((op) => op.kind === "mirror-conflict").length,
     localDrift: operations.filter((op) => op.kind === "local-drift").length,
     noop: operations.filter((op) => op.kind === "noop").length,
     queueAgent: operations.filter((op) => op.kind === "queue-agent").length,
@@ -480,6 +701,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     skills: input.skills,
     ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
     components: nextComponents,
+    ...(Object.keys(mirrorConflictRecords).length > 0 ? { mirrorConflicts: mirrorConflictRecords } : {}),
   };
 
   return {

@@ -1,9 +1,15 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { buildAgentPlan, completeAgentTask, type AgentTaskItem } from "./agent-bridge.js";
+import {
+  buildAgentPlan,
+  completeAgentTask,
+  validateMergeTarget,
+  type AgentTaskItem,
+} from "./agent-bridge.js";
+import { validateAdoptionAudit } from "./hybrid-adoption.js";
 import { loadManifest } from "./manifest.js";
-import type { AgentRunnerId, ComponentId, RepoFacts } from "./types.js";
+import type { AgentRunnerId, ComponentId, MergeReferenceSyntax, RepoFacts, StaticConfigMergeSpec } from "./types.js";
 
 export type ExecutableAgentRunner = Exclude<AgentRunnerId, "manual">;
 
@@ -42,6 +48,7 @@ export interface ArtifactValidationResult {
 export interface AutomatedTaskOutcome {
   readonly componentId: ComponentId;
   readonly kind: "pending" | "stale";
+  readonly type: AgentTaskItem["type"];
   readonly skill: string;
   readonly status: "completed" | "failed";
   readonly attempts: number;
@@ -171,12 +178,69 @@ export function buildAgentCommand(
   }
 }
 
+function retrySection(retryErrors: readonly string[] | undefined): readonly string[] {
+  if (retryErrors === undefined || retryErrors.length === 0) {
+    return [];
+  }
+  return [
+    "",
+    "## Previous Attempt Failed Deterministic Validation (Fix All Issues Below)",
+    ...retryErrors.map((e) => `- ${e}`),
+  ];
+}
+
+const MERGE_RULE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = {
+  js: "Import or extend every required preset",
+  shell: "Invoke every required preset script as a command (it must keep running on every gate run)",
+  yaml: "List every required preset path as a value (for example a `ruleDirs` entry)",
+};
+
+const SNIPPET_FENCE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = { js: "js", shell: "sh", yaml: "yaml" };
+
+/** Focused prompt for a static-config merge task: edit one existing config to wire kanon's preset(s) in. */
+function buildMergePrompt(
+  facts: RepoFacts,
+  task: AgentTaskItem,
+  merge: StaticConfigMergeSpec,
+  retryErrors: readonly string[] | undefined,
+): string {
+  const refs = merge.references.map((ref) => `"${ref}"`).join(", ");
+  return [
+    `You are executing an automated kanon static-config merge task for repository "${facts.packageName}".`,
+    "",
+    "## Task Specification",
+    `- Component: ${task.componentId}`,
+    "- Mode: static-config merge (wire kanon preset into an existing config)",
+    `- Goal: ${task.summary}`,
+    `- Proof standard: ${task.proofStandard}`,
+    `- The only file you may edit: ${merge.target}`,
+    `- Required preset module specifier(s), verbatim: ${refs}`,
+    "",
+    "## Strict Rules",
+    `1. Edit ${merge.target} in place. Do not create a second config file, and do not delete or rename ${merge.target}.`,
+    `2. ${MERGE_RULE_BY_SYNTAX[merge.syntax ?? "js"]} using exactly ${refs}; kanon validates this deterministically.`,
+    "3. Apply the kanon preset(s) first and keep every existing repo rule, plugin, ignore, and override after them, unchanged.",
+    "4. Do not edit the managed .kanon/ preset files; they are owned and upgraded by kanon.",
+    "5. Do NOT edit .kanon.json directly; kanon validates your edit and stamps .kanon.json automatically after you finish.",
+    "",
+    "## Reference Snippet (adapt to the existing config's structure)",
+    `\`\`\`${SNIPPET_FENCE_BY_SYNTAX[merge.syntax ?? "js"]}`,
+    merge.snippet.trimEnd(),
+    "```",
+    ...retrySection(retryErrors),
+  ].join("\n");
+}
+
 export function buildTaskPrompt(
   rootDir: string,
   facts: RepoFacts,
   task: AgentTaskItem,
   retryErrors?: readonly string[],
 ): string {
+  if (task.merge !== undefined) {
+    return buildMergePrompt(facts, task, task.merge, retryErrors);
+  }
+
   const absSkillPath = resolve(rootDir, task.skillPath);
   const skillText = existsSync(absSkillPath)
     ? readFileSync(absSkillPath, "utf8").trim()
@@ -186,12 +250,36 @@ export function buildTaskPrompt(
     .map(([k, v]) => `  - ${k}: ${v}`)
     .join("\n");
 
+  const adoption = task.adoption;
+  const mode =
+    task.kind === "stale"
+      ? `maintenance sync (${task.commitsBehind ?? 0} commits behind ${task.syncCommit ?? "unknown"})`
+      : adoption?.resolution === "audit"
+        ? "audit & upgrade existing artifact(s) in place"
+        : "initial generation";
+  const adoptionLines: string[] =
+    adoption === undefined
+      ? []
+      : [
+          `- Existing artifact(s) bound to this Component, names preserved verbatim (never rename them): ${adoption.names.join(", ")}`,
+          ...(adoption.resolution === "audit" && (adoption.requiredSections ?? []).length > 0
+            ? [`- Every SKILL.md must keep its existing content and gain these section headings: ${(adoption.requiredSections ?? []).join(", ")}`]
+            : []),
+        ];
+  const adoptionRules: string[] =
+    adoption === undefined
+      ? []
+      : [
+          "6. These artifacts already existed before kanon: edit them in place, preserve every existing instruction, command, and piece of domain knowledge, and never replace them with a fresh template.",
+        ];
+
   const sections: string[] = [
     `You are executing an automated kanon Hybrid setup task for repository "${facts.packageName}".`,
     "",
     "## Task Specification",
     `- Component: ${task.componentId}`,
-    `- Mode: ${task.kind === "stale" ? `maintenance sync (${task.commitsBehind ?? 0} commits behind ${task.syncCommit ?? "unknown"})` : "initial generation"}`,
+    `- Mode: ${mode}`,
+    ...adoptionLines,
     `- Goal: ${task.summary}`,
     `- Proof standard: ${task.proofStandard}`,
     `- Target files you must author or update: ${task.expectedPaths.join(", ")}`,
@@ -208,18 +296,13 @@ export function buildTaskPrompt(
     "3. Every SKILL.md file you write must start with valid YAML frontmatter containing name and description.",
     "4. Prove your artifact works end-to-end per the proof standard before exiting.",
     "5. Do NOT edit .kanon.json directly; kanon validates your outputs and stamps .kanon.json automatically after you finish.",
+    ...adoptionRules,
     "",
     `## Methodology (${task.skill})`,
     skillText,
   ];
 
-  if (retryErrors !== undefined && retryErrors.length > 0) {
-    sections.push(
-      "",
-      "## Previous Attempt Failed Deterministic Validation (Fix All Issues Below)",
-      ...retryErrors.map((e) => `- ${e}`),
-    );
-  }
+  sections.push(...retrySection(retryErrors));
 
   return sections.join("\n");
 }
@@ -228,6 +311,10 @@ export function validateTaskArtifacts(
   rootDir: string,
   task: AgentTaskItem,
 ): ArtifactValidationResult {
+  if (task.merge !== undefined) {
+    return validateMergeTarget(rootDir, task.merge);
+  }
+
   const errors: string[] = [];
 
   for (const relPath of task.expectedPaths) {
@@ -262,6 +349,11 @@ export function validateTaskArtifacts(
         }
       }
     }
+  }
+
+  if (task.adoption !== undefined) {
+    const audit = validateAdoptionAudit(rootDir, task.expectedPaths, task.adoption);
+    errors.push(...audit.errors.filter((error) => !error.startsWith("Expected file is missing")));
   }
 
   return {
@@ -369,6 +461,7 @@ export async function runAutomatedAgentTasks(
     const outcome: AutomatedTaskOutcome = {
       componentId: task.componentId,
       kind: task.kind,
+      type: task.type,
       skill: task.skill,
       status: completed ? "completed" : "failed",
       attempts,

@@ -1,4 +1,9 @@
-import type { ComponentDefinition, ComponentId, RepoFacts } from "../core/types.js";
+import type {
+  BrownfieldDetectContext,
+  ComponentDefinition,
+  ComponentId,
+  RepoFacts,
+} from "../core/types.js";
 import { codemodsComponent } from "./layer1-codebase/codemods.js";
 import { domainModelComponent } from "./layer1-codebase/domain-model.js";
 import { strictTypesComponent } from "./layer1-codebase/strict-types.js";
@@ -30,6 +35,7 @@ function widen<TOptions extends Record<string, unknown>>(
     templateVersion: def.templateVersion,
     optionsSchema: def.optionsSchema,
     defaultOptions: (facts) => def.defaultOptions(facts),
+    ...(def.detectBrownfield !== undefined ? { detectBrownfield: (ctx: BrownfieldDetectContext) => def.detectBrownfield?.(ctx) } : {}),
     planArtifacts: (ctx) => {
       const parsed = def.optionsSchema.parse(ctx.options);
       return def.planArtifacts({

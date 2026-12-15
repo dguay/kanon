@@ -1,11 +1,16 @@
 import { z } from "zod";
 import type { ComponentDefinition, DesiredFile } from "../../core/types.js";
+import { boundDocs, indexedSkillFiles } from "../brownfield-hybrid.js";
 
 const optionsSchema = z.object({
   createClaudePointer: z.boolean(),
 });
 
 type AgentsMdOptions = z.infer<typeof optionsSchema>;
+
+function codeList(paths: readonly string[]): string {
+  return paths.map((path) => `\`${path}\``).join(", ");
+}
 
 function readStringOption(
   allOptions: ReadonlyMap<string, Record<string, unknown>>,
@@ -38,23 +43,40 @@ export const agentsMdMinimalComponent: ComponentDefinition<AgentsMdOptions> = {
       lines.push("- **Canonical gate:** `./check.sh` (run locally and in CI)");
     }
     if (ctx.selectedComponents.has("domain-model")) {
-      const glossary = ctx.facts.existingFiles.has("GLOSSARY-MAP.md") ? "GLOSSARY-MAP.md" : "GLOSSARY.md";
-      lines.push(`- **Domain glossary & ADRs:** \`${glossary}\`, \`docs/adr/\``);
+      const adoptedDocs = boundDocs(ctx.allBrownfield?.get("domain-model"));
+      if (adoptedDocs !== undefined) {
+        lines.push(`- **Domain glossary:** ${codeList(adoptedDocs)}`);
+      } else {
+        const glossary = ctx.facts.existingFiles.has("GLOSSARY-MAP.md") ? "GLOSSARY-MAP.md" : "GLOSSARY.md";
+        lines.push(`- **Domain glossary & ADRs:** \`${glossary}\`, \`docs/adr/\``);
+      }
     }
     if (ctx.selectedComponents.has("runtime-verification")) {
       const app = readStringOption(ctx.allOptions, "runtime-verification", "appName", ctx.facts.packageName);
-      lines.push(`- **Runtime verification:** \`${ctx.skills.canonicalDir}/verify-${app}/SKILL.md\``);
+      const files = indexedSkillFiles(
+        ctx.allBrownfield?.get("runtime-verification"),
+        `${ctx.skills.canonicalDir}/verify-${app}/SKILL.md`,
+      );
+      lines.push(`- **Runtime verification:** ${codeList(files)}`);
     }
     if (ctx.selectedComponents.has("debug-skill")) {
       const app = readStringOption(ctx.allOptions, "debug-skill", "appName", ctx.facts.packageName);
-      lines.push(`- **Debugging helpers:** \`${ctx.skills.canonicalDir}/debug-${app}/SKILL.md\``);
+      const files = indexedSkillFiles(
+        ctx.allBrownfield?.get("debug-skill"),
+        `${ctx.skills.canonicalDir}/debug-${app}/SKILL.md`,
+      );
+      lines.push(`- **Debugging helpers:** ${codeList(files)}`);
     }
     if (ctx.selectedComponents.has("ui-fuzzing-bombadil")) {
       lines.push("- **UI property fuzzing:** `verification/bombadil/spec.ts` (`fuzz:ui`)");
     }
     if (ctx.selectedComponents.has("formal-verification")) {
       const area = readStringOption(ctx.allOptions, "formal-verification", "areaName", "core");
-      lines.push(`- **Formal verification:** \`${ctx.skills.canonicalDir}/verify-formal-${area}/SKILL.md\``);
+      const files = indexedSkillFiles(
+        ctx.allBrownfield?.get("formal-verification"),
+        `${ctx.skills.canonicalDir}/verify-formal-${area}/SKILL.md`,
+      );
+      lines.push(`- **Formal verification:** ${codeList(files)}`);
     }
     if (ctx.selectedComponents.has("maintenance-skills")) {
       lines.push(

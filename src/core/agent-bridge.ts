@@ -1,11 +1,24 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { validateAdoptionAudit } from "./hybrid-adoption.js";
 import { countCommitsSince, getGitHead, loadManifest, saveManifest } from "./manifest.js";
-import { COMPONENT_IDS, type ComponentId, type KanonManifest } from "./types.js";
+import { validateStaticConfigMerge } from "./static-config-merge.js";
+import {
+  COMPONENT_IDS,
+  type ComponentId,
+  type HybridAdoptionSpec,
+  type KanonManifest,
+  type StaticConfigMergeSpec,
+} from "./types.js";
 
 export interface AgentTaskItem {
   readonly componentId: ComponentId;
   readonly kind: "pending" | "stale";
+  /** `hybrid`: author a repo-specific artifact; `static-config-merge`: wire a `.kanon/...` preset into an existing config. */
+  readonly type: "hybrid" | "static-config-merge";
+  readonly merge?: StaticConfigMergeSpec;
+  /** Existing Hybrid artifacts bound to the Component (Adopt as-is or Audit & upgrade), names verbatim. */
+  readonly adoption?: HybridAdoptionSpec;
   readonly skill: string;
   readonly skillPath: string;
   readonly summary: string;
@@ -43,10 +56,16 @@ export function buildAgentPlan(rootDir: string, manifest: KanonManifest): AgentP
         ? `kanon agent-plan --complete ${id} ${coveredFlags}`
         : `kanon agent-plan --complete ${id}`;
 
+    const typing: Pick<AgentTaskItem, "type" | "merge" | "adoption"> =
+      task.merge !== undefined
+        ? { type: "static-config-merge", merge: task.merge }
+        : { type: "hybrid", ...(task.adoption !== undefined ? { adoption: task.adoption } : {}) };
+
     if (task.status === "pending") {
       pending.push({
         componentId: id,
         kind: "pending",
+        ...typing,
         skill: task.generatorSkill,
         skillPath: `${manifest.skills.canonicalDir}/${task.generatorSkill}/SKILL.md`,
         summary: task.summary,
@@ -66,6 +85,7 @@ export function buildAgentPlan(rootDir: string, manifest: KanonManifest): AgentP
         stale.push({
           componentId: id,
           kind: "stale",
+          ...typing,
           skill: task.maintainSkill,
           skillPath: `${manifest.skills.canonicalDir}/${task.maintainSkill}/SKILL.md`,
           summary: `Sync ${id} after ${commitsBehind} commits touching covered paths`,
@@ -131,6 +151,20 @@ export function completeAgentTask(options: CompleteAgentTaskOptions): CompleteAg
     );
   }
 
+  if (task.merge !== undefined && options.skipPathCheck !== true) {
+    const validation = validateStaticConfigMerge(readMergeTarget(options.rootDir, task.merge), task.merge);
+    if (!validation.ok) {
+      throw new Error(`Cannot complete "${options.componentId}": ${validation.errors.join("; ")}`);
+    }
+  }
+
+  if (task.adoption !== undefined && options.skipPathCheck !== true) {
+    const audit = validateAdoptionAudit(options.rootDir, task.expectedPaths, task.adoption);
+    if (!audit.ok) {
+      throw new Error(`Cannot complete "${options.componentId}": ${audit.errors.join("; ")}`);
+    }
+  }
+
   const syncCommit = getGitHead(options.rootDir);
   const coveredPaths =
     options.coveredPaths !== undefined && options.coveredPaths.length > 0
@@ -163,4 +197,44 @@ export function completeAgentTask(options: CompleteAgentTaskOptions): CompleteAg
     coveredPaths,
     verifiedPaths: task.expectedPaths,
   };
+}
+
+function readMergeTarget(rootDir: string, merge: StaticConfigMergeSpec): string | undefined {
+  const abs = resolve(rootDir, merge.target);
+  return existsSync(abs) ? readFileSync(abs, "utf8") : undefined;
+}
+
+/** Deterministic check that a static-config merge target on disk references every expected `.kanon/...` preset. */
+export function validateMergeTarget(
+  rootDir: string,
+  merge: StaticConfigMergeSpec,
+): { readonly ok: boolean; readonly errors: readonly string[] } {
+  return validateStaticConfigMerge(readMergeTarget(rootDir, merge), merge);
+}
+
+/**
+ * Pending static-config merge tasks whose target config already references the expected preset(s), e.g. because the
+ * user pasted the snippet by hand. Read-only.
+ */
+export function findWiredMergeTasks(rootDir: string, manifest: KanonManifest): readonly ComponentId[] {
+  return COMPONENT_IDS.filter((id) => {
+    const task = manifest.components[id]?.agentTask;
+    return task?.status === "pending" && task.merge !== undefined && validateMergeTarget(rootDir, task.merge).ok;
+  });
+}
+
+/**
+ * Stamps every already-wired pending merge task completed through the Manifest bridge, with no agent run and no prompt.
+ * Writes `.kanon.json` only when at least one task is completed.
+ */
+export function autoCompleteWiredMergeTasks(rootDir: string): readonly ComponentId[] {
+  const manifest = loadManifest(rootDir);
+  if (manifest === undefined) {
+    return [];
+  }
+  const wired = findWiredMergeTasks(rootDir, manifest);
+  for (const componentId of wired) {
+    completeAgentTask({ rootDir, componentId, note: "Wiring detected in existing config by kanon" });
+  }
+  return wired;
 }

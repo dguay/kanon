@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { saveManifest, serializeManifest } from "./manifest.js";
 import { syncSkillMirrors } from "./patchers/mirror.js";
@@ -29,8 +29,20 @@ export interface ApplyResult {
   readonly backupFiles: readonly string[];
   readonly installedPackages: readonly string[];
   readonly mirroredSkills: readonly string[];
+  /** Mirror skill directories moved into the canonical skills directory (`<mirror> -> <canonical>`). */
+  readonly promotedSkills: readonly string[];
   readonly manifestChanged: boolean;
   readonly hadUnresolvedConflicts: boolean;
+}
+
+/** Like existsSync, but true for symlinks too (including dangling ones), which must be moved, never skipped. */
+function pathExists(absPath: string): boolean {
+  try {
+    lstatSync(absPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function writeAtomicFile(rootDir: string, relativePath: string, content: string, executable?: boolean): void {
@@ -51,18 +63,23 @@ export async function applyPlan(
   const backupFiles: string[] = [];
   const installedPackages: string[] = [];
   const mirroredSkills: string[] = [];
+  const promotedSkills: string[] = [];
 
   if (options.dryRun === true) {
     return {
       writtenFiles,
       skippedConflicts: plan.operations
-        .filter((op): op is Extract<PlannedOp, { kind: "conflict" }> => op.kind === "conflict")
+        .filter(
+          (op): op is Extract<PlannedOp, { kind: "conflict" | "mirror-conflict" }> =>
+            op.kind === "conflict" || op.kind === "mirror-conflict",
+        )
         .map((op) => op.path),
       backupFiles,
       installedPackages,
       mirroredSkills,
+      promotedSkills,
       manifestChanged: false,
-      hadUnresolvedConflicts: plan.counts.conflict > 0,
+      hadUnresolvedConflicts: plan.counts.conflict + plan.counts.mirrorConflict > 0,
     };
   }
 
@@ -74,10 +91,46 @@ export async function applyPlan(
   for (const op of plan.operations) {
     switch (op.kind) {
       case "noop":
+      case "adopt":
       case "local-drift":
       case "queue-agent":
       case "flag-stale-agent":
         break;
+
+      case "mirror-conflict":
+        // Unresolved: the pre-existing mirror entry is never touched without an explicit decision.
+        skippedConflicts.push(op.path);
+        break;
+
+      case "promote-skill": {
+        // Rename (never copy-then-delete) so the user's skill directory cannot be lost half-way.
+        const absSrc = resolve(plan.rootDir, op.path);
+        const absDest = resolve(plan.rootDir, op.canonicalPath);
+        if (pathExists(absDest)) {
+          throw new Error(`Refusing to promote ${op.path}: ${op.canonicalPath} already exists; re-run kanon to re-plan.`);
+        }
+        if (pathExists(absSrc)) {
+          mkdirSync(dirname(absDest), { recursive: true });
+          renameSync(absSrc, absDest);
+          promotedSkills.push(`${op.path} -> ${op.canonicalPath}`);
+        }
+        break;
+      }
+
+      case "replace": {
+        // Move (never copy) so the tool cannot see two competing configs; the planner already picked a free name.
+        const absSrc = resolve(plan.rootDir, op.path);
+        const absBackup = resolve(plan.rootDir, op.backupPath);
+        if (pathExists(absSrc)) {
+          if (pathExists(absBackup)) {
+            throw new Error(`Refusing to overwrite existing backup ${op.backupPath}; re-run kanon to re-plan.`);
+          }
+          mkdirSync(dirname(absBackup), { recursive: true });
+          renameSync(absSrc, absBackup);
+          backupFiles.push(op.backupPath);
+        }
+        break;
+      }
 
       case "create":
         writeAtomicFile(plan.rootDir, op.path, op.content, op.executable);
@@ -170,14 +223,16 @@ export async function applyPlan(
       }
 
       case "mirror-skills": {
-        const result = syncSkillMirrors(
-          plan.rootDir,
-          op.canonicalDir,
-          op.mirrors,
-          op.skillNames,
-          op.strategy,
-        );
+        const result = syncSkillMirrors(plan.rootDir, {
+          canonicalDir: op.canonicalDir,
+          mirrors: op.mirrors,
+          skillNames: op.skillNames,
+          strategy: op.strategy,
+          excluded: op.excluded,
+          ownedCopies: op.ownedCopies,
+        });
         mirroredSkills.push(...result.synced);
+        skippedConflicts.push(...result.blocked);
         break;
       }
 
@@ -210,6 +265,7 @@ export async function applyPlan(
     backupFiles,
     installedPackages,
     mirroredSkills,
+    promotedSkills,
     manifestChanged,
     hadUnresolvedConflicts: skippedConflicts.length > 0,
   };

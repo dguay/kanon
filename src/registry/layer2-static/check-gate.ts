@@ -1,11 +1,14 @@
 import { z } from "zod";
+import { staticConfigMergeTask } from "../../core/static-config-merge.js";
 import { loadTemplateFile } from "../../core/templates.js";
 import type {
   ComponentDefinition,
   DesiredFile,
   MarkerPatchSpec,
   PackageManager,
+  ToolConfigKind,
 } from "../../core/types.js";
+import { detectExistingConfig, pickMergeTarget } from "../brownfield-config.js";
 
 const optionsSchema = z.object({
   includeCiWorkflow: z.boolean(),
@@ -13,6 +16,18 @@ const optionsSchema = z.object({
 });
 
 type CheckGateOptions = z.infer<typeof optionsSchema>;
+
+const GATE_KINDS: ReadonlySet<ToolConfigKind> = new Set(["check-script"]);
+const RUNNER_PATH = "./.kanon/run-gate.sh";
+const MERGE_TASK_VERSION = 1;
+
+function gateMergeSnippet(target: string): string {
+  return [
+    `# Add this line to ${target} (after \`set -e\` / \`cd "$(dirname "$0")"\`), next to your existing checks:`,
+    RUNNER_PATH,
+    "",
+  ].join("\n");
+}
 
 function pkgRunPrefix(pm: PackageManager): string {
   switch (pm) {
@@ -73,7 +88,16 @@ export const checkGateComponent: ComponentDefinition<CheckGateOptions> = {
       nodeVersion: "22",
     };
   },
+  detectBrownfield(ctx) {
+    return detectExistingConfig({
+      facts: ctx.facts,
+      templatesDir: ctx.templatesDir,
+      kinds: GATE_KINDS,
+      mergeableKinds: GATE_KINDS,
+    });
+  },
   planArtifacts(ctx) {
+    const resolution = ctx.brownfield?.resolution;
     const steps: string[] = [];
     if (ctx.selectedComponents.has("strict-types")) steps.push("run_if_script typecheck");
     if (ctx.selectedComponents.has("lint-rules")) steps.push("run_if_script lint");
@@ -97,20 +121,28 @@ cd "$(dirname "$0")"
 # Add custom repository-specific checks below. Upgrading kanon updates .kanon/run-gate.sh without touching this file.
 `;
 
-    const files: DesiredFile[] = [
-      {
-        path: ".kanon/run-gate.sh",
-        ownership: "managed",
-        content: runner,
-        executable: true,
-      },
-      {
+    // Adopt as-is keeps the existing gate untouched: no orphaned .kanon/run-gate.sh and no check script edits.
+    const files: DesiredFile[] =
+      resolution === "adopt"
+        ? []
+        : [
+            {
+              path: ".kanon/run-gate.sh",
+              ownership: "managed",
+              content: runner,
+              executable: true,
+            },
+          ];
+    // Merge/wire keeps the existing check.sh; invoking the managed runner from it is queued as a merge task.
+    const mergeTarget = pickMergeTarget(ctx.brownfield, ["check.sh"]);
+    if (resolution !== "adopt" && mergeTarget === undefined) {
+      files.push({
         path: "check.sh",
         ownership: "scaffold-once",
         content: wrapper,
         executable: true,
-      },
-    ];
+      });
+    }
 
     const markerPatches: MarkerPatchSpec[] = ctx.options.includeCiWorkflow
       ? [
@@ -127,18 +159,27 @@ cd "$(dirname "$0")"
     return {
       files,
       markerPatches,
-      jsonPatches: [
-        {
-          path: "package.json",
-          edits: [
-            {
-              path: ["scripts", "check"],
-              value: "./check.sh",
-              strategy: "set-if-absent",
-            },
-          ],
-        },
-      ],
+      ...(mergeTarget !== undefined
+        ? {
+            agentTask: staticConfigMergeTask({
+              target: mergeTarget,
+              references: [RUNNER_PATH],
+              snippet: gateMergeSnippet(mergeTarget),
+              toolLabel: "gate script",
+              templateVersion: MERGE_TASK_VERSION,
+              syntax: "shell",
+            }),
+          }
+        : {}),
+      jsonPatches:
+        resolution === "adopt"
+          ? []
+          : [
+              {
+                path: "package.json",
+                edits: [{ path: ["scripts", "check"], value: "./check.sh", strategy: "set-if-absent" }],
+              },
+            ],
     };
   },
 };

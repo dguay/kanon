@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import pc from "picocolors";
-import { buildAgentPlan, completeAgentTask } from "../core/agent-bridge.js";
+import { buildAgentPlan, completeAgentTask, type AgentTaskItem } from "../core/agent-bridge.js";
 import {
   detectAgentRunners,
   isAgentRunnerId,
@@ -164,6 +164,12 @@ Components (Poteto Pyramid order):
   L5: pr-proof-contract`);
 }
 
+function describeTask(task: AgentTaskItem): string {
+  return task.merge !== undefined
+    ? `${task.componentId} (merge: wire ${task.merge.references.join(", ")} into ${task.merge.target})`
+    : task.componentId;
+}
+
 function runDoctor(cwd: string, jsonOutput: boolean): number {
   const facts = inspectRepo(cwd);
   const manifest = loadManifest(facts.rootDir);
@@ -230,7 +236,7 @@ function runDoctor(cwd: string, jsonOutput: boolean): number {
       checks.push({
         name: "Repo-specific skills",
         status: "yellow",
-        detail: `${agentPlan.pending.length} pending: ${agentPlan.pending.map((t) => t.componentId).join(", ")} (run \`kanon\`)`,
+        detail: `${agentPlan.pending.length} pending: ${agentPlan.pending.map(describeTask).join(", ")} (run \`kanon\` or /kanon-bootstrap)`,
       });
     } else if (agentPlan.stale.length > 0) {
       checks.push({
@@ -369,6 +375,15 @@ export async function runCli(
           console.log(pc.green("All repo-specific skills are completed and in sync."));
         } else {
           for (const item of payload.pending) {
+            if (item.merge !== undefined) {
+              console.log(
+                `${pc.magenta("MERGE  ")} ${item.componentId} -> ${item.merge.target} (reference ${item.merge.references.join(", ")})`,
+              );
+              console.log(`        ${item.summary}`);
+              console.log(item.merge.snippet.trimEnd().replace(/^/gm, "        "));
+              console.log(`        Complete: ${item.completeCommand}`);
+              continue;
+            }
             console.log(`${pc.magenta("PENDING")} ${item.componentId} -> ${item.skillPath}`);
             console.log(`        ${item.summary}`);
             console.log(`        Complete: ${item.completeCommand}`);

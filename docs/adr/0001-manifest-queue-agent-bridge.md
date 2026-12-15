@@ -24,3 +24,4 @@ Split every Hybrid component cleanly at `.kanon.json`:
 - Zero vendor lock-in and zero LLM credentials inside the CLI.
 - Manifest schema integrity and `syncCommit` stamps stay enforced by Zod and Git inside `kanon`.
 - Re-running `kanon status` or `kanon` later detects code drift deterministically against `syncCommit` and points to the matching `maintain-*` skill.
+- Static Components reuse the same queue for **Merge/wire preset**: a Static-config Merge Task (`agentTask.merge`) asks the agent to wire a `.kanon/...` preset into an existing config. Its deterministic validator checks that the target references the preset, both in automated runs and in `kanon agent-plan --complete`. A pending task whose target already references the preset is marked completed on the next `kanon` run.

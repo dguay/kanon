@@ -6,10 +6,13 @@ import {
   COMPONENT_IDS,
   MANIFEST_FILENAME,
   SKILL_MIRROR_TARGETS,
+  type BrownfieldRecord,
   type ComponentId,
   type FileHash,
+  type HybridAdoptionSpec,
   type InstalledComponentRecord,
   type KanonManifest,
+  type MirrorConflictRecord,
 } from "./types.js";
 
 const fileHashSchema = z
@@ -37,6 +40,19 @@ const trackedFileRecordSchema = z.object({
   executable: z.boolean().optional(),
 });
 
+const staticConfigMergeSchema = z.object({
+  target: z.string().min(1),
+  references: z.array(z.string().min(1)).min(1),
+  snippet: z.string(),
+  syntax: z.enum(["js", "shell", "yaml"]).optional(),
+});
+
+const hybridAdoptionSchema = z.object({
+  resolution: z.enum(["adopt", "audit"]),
+  names: z.array(z.string().min(1)),
+  requiredSections: z.array(z.string().min(1)).optional(),
+});
+
 const agentTaskRecordSchema = z.object({
   generatorSkill: z.string().min(1),
   maintainSkill: z.string().min(1).optional(),
@@ -49,6 +65,28 @@ const agentTaskRecordSchema = z.object({
   syncCommit: z.string().min(7).optional(),
   completedAt: z.string().optional(),
   note: z.string().optional(),
+  merge: staticConfigMergeSchema.optional(),
+  adoption: hybridAdoptionSchema.optional(),
+});
+
+const boundSkillSchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  origin: z.string().min(1).optional(),
+});
+
+const brownfieldRecordSchema = z.object({
+  resolution: z.enum(["adopt", "merge", "audit", "separate", "replace"]),
+  tool: z.string().min(1),
+  paths: z.array(z.string()),
+  backups: z.array(z.string()).optional(),
+  upgradeMajor: z.boolean().optional(),
+  skills: z.array(boundSkillSchema).optional(),
+});
+
+const mirrorConflictRecordSchema = z.object({
+  resolution: z.enum(["promote", "adopt", "replace"]),
+  backup: z.string().min(1).optional(),
 });
 
 const installedComponentSchema = z.object({
@@ -58,6 +96,7 @@ const installedComponentSchema = z.object({
   ownedJsonKeys: z.record(z.string(), z.array(z.string())),
   skillNames: z.array(z.string()).optional(),
   agentTask: agentTaskRecordSchema.optional(),
+  brownfield: brownfieldRecordSchema.optional(),
 });
 
 const manifestSchema = z.object({
@@ -76,10 +115,38 @@ const manifestSchema = z.object({
   }),
   agent: agentRunnerConfigSchema.optional(),
   components: z.record(z.string(), installedComponentSchema),
+  mirrorConflicts: z.record(z.string(), mirrorConflictRecordSchema).optional(),
 });
 
 function isComponentId(value: string): value is ComponentId {
   return COMPONENT_IDS.some((id) => id === value);
+}
+
+function normalizeBrownfieldRecord(raw: z.infer<typeof brownfieldRecordSchema>): BrownfieldRecord {
+  return {
+    resolution: raw.resolution,
+    tool: raw.tool,
+    paths: raw.paths,
+    ...(raw.backups !== undefined ? { backups: raw.backups } : {}),
+    ...(raw.upgradeMajor !== undefined ? { upgradeMajor: raw.upgradeMajor } : {}),
+    ...(raw.skills !== undefined
+      ? {
+          skills: raw.skills.map((skill) => ({
+            name: skill.name,
+            path: skill.path,
+            ...(skill.origin !== undefined ? { origin: skill.origin } : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+function normalizeAdoption(raw: z.infer<typeof hybridAdoptionSchema>): HybridAdoptionSpec {
+  return {
+    resolution: raw.resolution,
+    names: raw.names,
+    ...(raw.requiredSections !== undefined ? { requiredSections: raw.requiredSections } : {}),
+  };
 }
 
 function normalizeComponentRecord(
@@ -120,9 +187,21 @@ function normalizeComponentRecord(
               ? { completedAt: raw.agentTask.completedAt }
               : {}),
             ...(raw.agentTask.note !== undefined ? { note: raw.agentTask.note } : {}),
+            ...(raw.agentTask.merge !== undefined
+              ? {
+                  merge: {
+                    target: raw.agentTask.merge.target,
+                    references: raw.agentTask.merge.references,
+                    snippet: raw.agentTask.merge.snippet,
+                    ...(raw.agentTask.merge.syntax !== undefined ? { syntax: raw.agentTask.merge.syntax } : {}),
+                  },
+                }
+              : {}),
+            ...(raw.agentTask.adoption !== undefined ? { adoption: normalizeAdoption(raw.agentTask.adoption) } : {}),
           },
         }
       : {}),
+    ...(raw.brownfield !== undefined ? { brownfield: normalizeBrownfieldRecord(raw.brownfield) } : {}),
   };
 }
 
@@ -151,6 +230,9 @@ export function loadManifest(rootDir: string): KanonManifest | undefined {
         }
       : undefined;
 
+  const mirrorConflicts =
+    parsed.mirrorConflicts !== undefined ? normalizeMirrorConflicts(parsed.mirrorConflicts) : undefined;
+
   return {
     schemaVersion: parsed.schemaVersion,
     kanonVersion: parsed.kanonVersion,
@@ -158,7 +240,21 @@ export function loadManifest(rootDir: string): KanonManifest | undefined {
     skills: parsed.skills,
     ...(agent !== undefined ? { agent } : {}),
     components,
+    ...(mirrorConflicts !== undefined ? { mirrorConflicts } : {}),
   };
+}
+
+function normalizeMirrorConflicts(
+  raw: Readonly<Record<string, z.infer<typeof mirrorConflictRecordSchema>>>,
+): Record<string, MirrorConflictRecord> {
+  const out: Record<string, MirrorConflictRecord> = {};
+  for (const [path, rec] of Object.entries(raw).sort(([a], [b]) => a.localeCompare(b))) {
+    out[path] = {
+      resolution: rec.resolution,
+      ...(rec.backup !== undefined ? { backup: rec.backup } : {}),
+    };
+  }
+  return out;
 }
 
 export function serializeManifest(manifest: KanonManifest): string {
@@ -187,6 +283,9 @@ export function serializeManifest(manifest: KanonManifest): string {
     skills: manifest.skills,
     ...(manifest.agent !== undefined ? { agent: manifest.agent } : {}),
     components: sortedComponents,
+    ...(manifest.mirrorConflicts !== undefined && Object.keys(manifest.mirrorConflicts).length > 0
+      ? { mirrorConflicts: normalizeMirrorConflicts(manifest.mirrorConflicts) }
+      : {}),
   };
 
   return `${JSON.stringify(normalized, null, 2)}\n`;
