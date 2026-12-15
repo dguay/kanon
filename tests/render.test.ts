@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { formatPlan } from "../src/cli/render.js";
+import { formatPromptOption } from "../src/cli/wizard.js";
 import { computePlan } from "../src/core/planner.js";
 import { resolveTemplatesDir } from "../src/core/templates.js";
 import type { RepoFacts } from "../src/core/types.js";
@@ -47,5 +48,27 @@ describe("formatPlan pre-install manifest preview", () => {
     expect(rendered).toContain("eslint@^10.17.0");
     expect(rendered).toContain(".agents/skills/verify-example-repo/SKILL.md");
     expect(rendered).toContain("will run via claude");
+  });
+});
+
+describe("formatPromptOption", () => {
+  it("folds hints into labels so inactive options keep their explanations visible", () => {
+    const withHint = formatPromptOption({
+      value: "codemods",
+      label: "L1 (Codebase Shape): codemods",
+      hint: "CLI only | ast-grep AST codemod runner",
+    });
+    expect(withHint.value).toBe("codemods");
+    expect(withHint.label).toContain("L1 (Codebase Shape): codemods");
+    expect(withHint.label).toContain("(CLI only | ast-grep AST codemod runner)");
+
+    const withoutHint = formatPromptOption({
+      value: ".gemini/skills",
+      label: ".gemini/skills (Gemini CLI)",
+    });
+    expect(withoutHint).toEqual({
+      value: ".gemini/skills",
+      label: ".gemini/skills (Gemini CLI)",
+    });
   });
 });

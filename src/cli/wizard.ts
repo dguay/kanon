@@ -73,6 +73,17 @@ function abortIfCancelled<T>(value: T | symbol): T {
   return value;
 }
 
+export function formatPromptOption<T extends string>(
+  opt: SelectOption<T>,
+): { readonly value: T; readonly label: string } {
+  // @clack/prompts hides `hint` on unfocused, unselected options; folding it into
+  // `label` keeps every option's explanation visible without hovering or selecting it.
+  return {
+    value: opt.value,
+    label: opt.hint !== undefined ? `${opt.label} ${pc.dim(`(${opt.hint})`)}` : opt.label,
+  };
+}
+
 function createClackPrompts(): WizardPrompts {
   return {
     intro: (msg) => {
@@ -105,11 +116,7 @@ function createClackPrompts(): WizardPrompts {
         await p.select<string>({
           message: opts.message,
           ...(opts.initialValue !== undefined ? { initialValue: opts.initialValue } : {}),
-          options: opts.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-          })),
+          options: opts.options.map((opt) => formatPromptOption(opt)),
         }),
       );
       const matched = opts.options.find((opt) => opt.value === result);
@@ -129,11 +136,7 @@ function createClackPrompts(): WizardPrompts {
           message: opts.message,
           ...(opts.initialValues !== undefined ? { initialValues: [...opts.initialValues] } : {}),
           ...(opts.required !== undefined ? { required: opts.required } : {}),
-          options: opts.options.map((opt) => ({
-            value: opt.value,
-            label: opt.label,
-            ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-          })),
+          options: opts.options.map((opt) => formatPromptOption(opt)),
         }),
       );
       const selectedSet = new Set(result);
