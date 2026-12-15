@@ -19,6 +19,7 @@ Idempotent CLI wizard and agent bridge for installing and upgrading Poteto Pyram
 | Re-running `kanon` on an unchanged repo performs zero mutations | `tests/integration/fresh-ts-repo.test.ts` |
 | Upgrading managed presets preserves repo overrides and never silently clobbers local edits | `tests/integration/upgrade-old-repo.test.ts` |
 | Skill templates contain zero hardcoded `.cursor/skills` paths | `tests/templates.test.ts` |
+| Skill mirroring never removes a pre-existing mirror directory without an explicit resolution | `tests/mirror-conflicts.test.ts`, `tests/integration/skill-mirror-conflicts.test.ts` |
 
 ## Irreducible Judgment Rules
 

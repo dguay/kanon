@@ -11,6 +11,7 @@ import {
   type FileHash,
   type InstalledComponentRecord,
   type KanonManifest,
+  type MirrorConflictRecord,
 } from "./types.js";
 
 const fileHashSchema = z
@@ -60,6 +61,11 @@ const brownfieldRecordSchema = z.object({
   upgradeMajor: z.boolean().optional(),
 });
 
+const mirrorConflictRecordSchema = z.object({
+  resolution: z.enum(["promote", "adopt", "replace"]),
+  backup: z.string().min(1).optional(),
+});
+
 const installedComponentSchema = z.object({
   version: z.string().min(1),
   options: z.record(z.string(), z.unknown()),
@@ -86,6 +92,7 @@ const manifestSchema = z.object({
   }),
   agent: agentRunnerConfigSchema.optional(),
   components: z.record(z.string(), installedComponentSchema),
+  mirrorConflicts: z.record(z.string(), mirrorConflictRecordSchema).optional(),
 });
 
 function isComponentId(value: string): value is ComponentId {
@@ -172,6 +179,9 @@ export function loadManifest(rootDir: string): KanonManifest | undefined {
         }
       : undefined;
 
+  const mirrorConflicts =
+    parsed.mirrorConflicts !== undefined ? normalizeMirrorConflicts(parsed.mirrorConflicts) : undefined;
+
   return {
     schemaVersion: parsed.schemaVersion,
     kanonVersion: parsed.kanonVersion,
@@ -179,7 +189,21 @@ export function loadManifest(rootDir: string): KanonManifest | undefined {
     skills: parsed.skills,
     ...(agent !== undefined ? { agent } : {}),
     components,
+    ...(mirrorConflicts !== undefined ? { mirrorConflicts } : {}),
   };
+}
+
+function normalizeMirrorConflicts(
+  raw: Readonly<Record<string, z.infer<typeof mirrorConflictRecordSchema>>>,
+): Record<string, MirrorConflictRecord> {
+  const out: Record<string, MirrorConflictRecord> = {};
+  for (const [path, rec] of Object.entries(raw).sort(([a], [b]) => a.localeCompare(b))) {
+    out[path] = {
+      resolution: rec.resolution,
+      ...(rec.backup !== undefined ? { backup: rec.backup } : {}),
+    };
+  }
+  return out;
 }
 
 export function serializeManifest(manifest: KanonManifest): string {
@@ -208,6 +232,9 @@ export function serializeManifest(manifest: KanonManifest): string {
     skills: manifest.skills,
     ...(manifest.agent !== undefined ? { agent: manifest.agent } : {}),
     components: sortedComponents,
+    ...(manifest.mirrorConflicts !== undefined && Object.keys(manifest.mirrorConflicts).length > 0
+      ? { mirrorConflicts: normalizeMirrorConflicts(manifest.mirrorConflicts) }
+      : {}),
   };
 
   return `${JSON.stringify(normalized, null, 2)}\n`;

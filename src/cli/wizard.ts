@@ -27,7 +27,9 @@ import {
   type BrownfieldResolution,
   type ComponentId,
   type ConflictResolution,
+  type MirrorConflictResolution,
   type MirrorStrategy,
+  type PlannedOp,
   type SkillMirrorTarget,
   type SkillMode,
   type SkillsConfig,
@@ -240,6 +242,69 @@ async function promptBrownfield(
   return guard === "upgrade" ? { resolution, upgradeMajor: true } : { resolution: "adopt" };
 }
 
+type MirrorConflictOp = Extract<PlannedOp, { kind: "mirror-conflict" }>;
+
+function mirrorConflictOption(
+  resolution: MirrorConflictResolution,
+  op: MirrorConflictOp,
+  strategy: MirrorStrategy,
+  initialValue: MirrorConflictResolution,
+): SelectOption<MirrorConflictResolution> {
+  const recommended = resolution === initialValue ? " (Recommended)" : "";
+  const linkVerb = strategy === "symlink" ? "symlink" : "copy";
+  switch (resolution) {
+    case "promote":
+      return {
+        value: "promote",
+        label: `Promote to canonical & link back${recommended}`,
+        hint: `Move it to ${op.canonicalPath} and ${linkVerb} ${op.path} back to it`,
+      };
+    case "adopt":
+      return {
+        value: "adopt",
+        label: `Keep mirror local${recommended}`,
+        hint: "Leave it untouched and record the choice in .kanon.json; kanon will not link this skill here",
+      };
+    case "replace":
+      return {
+        value: "replace",
+        label: `Backup & replace${recommended}`,
+        hint: `Move it to ${op.path}.kanon.bak and ${linkVerb} kanon's ${op.canonicalPath} in its place`,
+      };
+    default: {
+      const _exhaustive: never = resolution;
+      return _exhaustive;
+    }
+  }
+}
+
+/** Asks how to resolve each skill mirror collision; a skill can be promoted into the canonical folder only once. */
+async function promptMirrorConflicts(
+  ui: WizardPrompts,
+  ops: readonly MirrorConflictOp[],
+  strategy: MirrorStrategy,
+): Promise<Map<string, MirrorConflictResolution>> {
+  const choices = new Map<string, MirrorConflictResolution>();
+  const promoted = new Set<string>();
+  for (const op of ops) {
+    const resolutions = promoted.has(op.skillName)
+      ? op.resolutions.filter((r) => r !== "promote")
+      : op.resolutions;
+    const initialValue = resolutions.includes(op.defaultResolution) ? op.defaultResolution : "replace";
+    const found = op.found === "symlink" ? `a symlink to ${op.linkTarget ?? "?"}` : `an existing ${op.found}`;
+    const choice = await ui.select<MirrorConflictResolution>({
+      message: `Skill mirror ${op.path} is ${found}, not kanon's link to ${op.canonicalPath}. How should kanon handle it?`,
+      initialValue,
+      options: resolutions.map((r) => mirrorConflictOption(r, op, strategy, initialValue)),
+    });
+    choices.set(op.path, choice);
+    if (choice === "promote") {
+      promoted.add(op.skillName);
+    }
+  }
+  return choices;
+}
+
 interface WizardOptions {
   readonly cwd: string;
   readonly dryRun: boolean;
@@ -295,7 +360,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   if (isExisting && baselinePlan !== undefined && baselineAgentPlan !== undefined) {
     const presetUpdates =
       baselinePlan.counts.create + baselinePlan.counts.upgrade + baselinePlan.counts.patch;
-    const conflicts = baselinePlan.counts.conflict;
+    const conflicts = baselinePlan.counts.conflict + baselinePlan.counts.mirrorConflict;
     const pendingSkills = baselineAgentPlan.pending.length;
     const staleSkills = baselineAgentPlan.stale.length;
     const uninstalledCount = available.length - installedIds.size;
@@ -620,17 +685,26 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   }
 
   // 5. Compute and display plan
-  const plan = computePlan({
-    facts,
-    manifest,
-    selectedComponents,
-    optionsByComponent,
-    brownfieldChoices,
-    skills,
-    ...(agentConfig !== undefined ? { agent: agentConfig } : {}),
-    registry: COMPONENT_REGISTRY,
-    templatesDir,
-  });
+  const planWith = (mirrorChoices: ReadonlyMap<string, MirrorConflictResolution>) =>
+    computePlan({
+      facts,
+      manifest,
+      selectedComponents,
+      optionsByComponent,
+      brownfieldChoices,
+      mirrorChoices,
+      skills,
+      ...(agentConfig !== undefined ? { agent: agentConfig } : {}),
+      registry: COMPONENT_REGISTRY,
+      templatesDir,
+    });
+  let plan = planWith(new Map());
+
+  // 5b. Skill mirror collisions: a dry run only reports them (exit code 3); a real run asks for an explicit resolution.
+  const mirrorConflictOps = plan.operations.filter((op): op is MirrorConflictOp => op.kind === "mirror-conflict");
+  if (!opts.dryRun && mirrorConflictOps.length > 0) {
+    plan = planWith(await promptMirrorConflicts(ui, mirrorConflictOps, skills.mirrorStrategy));
+  }
 
   const agentChanged =
     manifest !== undefined &&
@@ -646,6 +720,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     plan.counts.conflict > 0 ||
     plan.counts.adopt > 0 ||
     plan.counts.replace > 0 ||
+    plan.counts.promote > 0 ||
+    plan.counts.mirrorConflict > 0 ||
     (!opts.skipInstall && plan.operations.some((op) => op.kind === "install-packages")) ||
     manifest === undefined ||
     reconfigureSettings ||
@@ -682,7 +758,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
 
   if (opts.dryRun) {
     ui.outro("Dry run complete. No files were written and no agent was executed.");
-    return plan.counts.conflict > 0 ? 3 : 0;
+    return plan.counts.conflict + plan.counts.mirrorConflict > 0 ? 3 : 0;
   }
 
   if (!hasDeterministicChanges && agentRunnerToRun === undefined) {
@@ -714,6 +790,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   let hadUnresolvedConflicts = false;
   let writtenCount = 0;
   let backupFiles: readonly string[] = [];
+  let promotedSkills: readonly string[] = [];
   if (hasDeterministicChanges) {
     const primaryStack = facts.stacks[0] ?? "typescript";
     const stackAdapter = getStackAdapter(primaryStack);
@@ -736,6 +813,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     hadUnresolvedConflicts = result.hadUnresolvedConflicts;
     writtenCount = result.writtenFiles.length;
     backupFiles = result.backupFiles;
+    promotedSkills = result.promotedSkills;
   }
 
   // 7. Phase 2: Automated agent execution (per-task validation + retry + syncCommit checkpointing)
@@ -803,13 +881,16 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
       `Queued ${plan.counts.queueAgent} repo-specific skill task(s); re-run \`kanon\` or \`/kanon-bootstrap\` when ready.`,
     );
   }
+  if (promotedSkills.length > 0) {
+    closing.push(`Promoted ${promotedSkills.join(", ")} into the canonical skills folder.`);
+  }
   if (backupFiles.length > 0) {
     closing.push(
-      `Backed up ${backupFiles.join(", ")}. Review and remove the *.kanon.bak file(s) once nothing else needs them (they are not gitignored).`,
+      `Backed up ${backupFiles.join(", ")}. Review and remove the *.kanon.bak backup(s) once nothing else needs them (they are not gitignored).`,
     );
   }
   if (hadUnresolvedConflicts) {
-    closing.push("Some managed conflicts were skipped; re-run `kanon` to resolve them.");
+    closing.push("Some conflicts were skipped and left untouched; re-run `kanon` to resolve them.");
   }
   if (agentFailed) {
     closing.push("One or more skill tasks failed validation; re-run `kanon` to resume only unfinished tasks.");

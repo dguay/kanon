@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { backupPathFor, resolveBrownfield } from "./brownfield.js";
 import { countCommitsSince } from "./manifest.js";
+import { planMirrorConflicts } from "./mirror-conflicts.js";
+import { inspectMirrorPath } from "./patchers/mirror.js";
 import { applyJsonPatch } from "./patchers/json.js";
 import { applyMarkerPatch } from "./patchers/markers.js";
 import {
@@ -17,6 +19,8 @@ import {
   type ComponentId,
   type InstalledComponentRecord,
   type KanonManifest,
+  type MirrorConflictResolution,
+  type MirrorPathState,
   type PackageSpec,
   type PlannedOp,
   type ReconciliationPlan,
@@ -32,11 +36,15 @@ export interface PlanInput {
   readonly optionsByComponent: ReadonlyMap<ComponentId, Record<string, unknown>>;
   /** Explicit brownfield resolutions (wizard answers). Omitted Components keep their recorded or default one. */
   readonly brownfieldChoices?: ReadonlyMap<ComponentId, BrownfieldChoice>;
+  /** Explicit skill mirror conflict resolutions keyed by mirror target path (e.g. `.claude/skills/correct`). */
+  readonly mirrorChoices?: ReadonlyMap<string, MirrorConflictResolution>;
   readonly skills: SkillsConfig;
   readonly agent?: AgentRunnerConfig;
   readonly registry: readonly ComponentDefinition[];
   readonly templatesDir: string;
   readonly readDiskFile?: (relativePath: string) => string | undefined;
+  /** Read-only lstat-style view of a mirror path; defaults to inspecting the repository on disk. */
+  readonly readMirrorPath?: (relativePath: string) => MirrorPathState;
   readonly countDriftCommits?: (syncCommit: string, coveredPaths: readonly string[]) => number;
 }
 
@@ -98,7 +106,9 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     ...Object.keys(input.facts.packageJson?.devDependencies ?? {}),
   ]);
 
-  for (const def of orderedDefs) {
+  // Blueprints are pure, so compute them all up front: skill mirror conflicts must be planned (and promotions modeled)
+  // before any canonical skill file is planned.
+  const prepared = orderedDefs.map((def) => {
     const options = resolvedOptions.get(def.id) ?? def.defaultOptions(input.facts);
     const prevComponent = input.manifest?.components[def.id];
     const brownfield = resolveBrownfield({
@@ -117,6 +127,50 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       templatesDir: input.templatesDir,
       ...(brownfield !== undefined ? { brownfield: brownfield.record } : {}),
     });
+    return { def, options, prevComponent, brownfield, blueprint };
+  });
+
+  // 0a. Skill mirror collisions (pure detection; resolved only by explicit or recorded decisions).
+  const skillOwners = new Map<string, ComponentId>();
+  for (const { def, blueprint } of prepared) {
+    for (const skillName of blueprint.skillNames ?? []) {
+      if (!skillOwners.has(skillName)) skillOwners.set(skillName, def.id);
+    }
+  }
+  for (const id of COMPONENT_IDS) {
+    if (selectedSet.has(id)) continue;
+    for (const skillName of input.manifest?.components[id]?.skillNames ?? []) {
+      if (!skillOwners.has(skillName)) skillOwners.set(skillName, id);
+    }
+  }
+  const readMirrorPath =
+    input.readMirrorPath ?? ((relativePath: string) => inspectMirrorPath(input.facts.rootDir, relativePath));
+  const mirrorPlan =
+    input.skills.mirrors.length > 0 && skillOwners.size > 0
+      ? planMirrorConflicts({
+          skills: input.skills,
+          skillOwners,
+          readPathState: readMirrorPath,
+          previous: input.manifest?.mirrorConflicts,
+          choices: input.mirrorChoices,
+        })
+      : undefined;
+  if (mirrorPlan !== undefined) {
+    operations.push(...mirrorPlan.operations);
+    // A promoted directory becomes the canonical skill: model its files so kanon's own writes surface as conflicts.
+    for (const [mirrorPath, canonicalPath] of mirrorPlan.promotions) {
+      for (const { blueprint } of prepared) {
+        for (const desired of blueprint.files) {
+          if (desired.path.startsWith(`${canonicalPath}/`)) {
+            const suffix = desired.path.slice(canonicalPath.length);
+            virtualFileContents.set(desired.path, readDisk(`${mirrorPath}${suffix}`));
+          }
+        }
+      }
+    }
+  }
+
+  for (const { def, options, prevComponent, brownfield, blueprint } of prepared) {
 
     const trackedFiles: Record<string, TrackedFileRecord> = {
       ...(prevComponent?.files ?? {}),
@@ -520,6 +574,8 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       mirrors: input.skills.mirrors,
       strategy: input.skills.mirrorStrategy,
       skillNames: [...allSkillNames].sort((a, b) => a.localeCompare(b)),
+      excluded: mirrorPlan?.excluded ?? [],
+      ownedCopies: mirrorPlan?.ownedCopies ?? [],
     });
   }
 
@@ -530,6 +586,8 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     conflict: operations.filter((op) => op.kind === "conflict").length,
     adopt: operations.filter((op) => op.kind === "adopt").length,
     replace: operations.filter((op) => op.kind === "replace").length,
+    promote: operations.filter((op) => op.kind === "promote-skill").length,
+    mirrorConflict: operations.filter((op) => op.kind === "mirror-conflict").length,
     localDrift: operations.filter((op) => op.kind === "local-drift").length,
     noop: operations.filter((op) => op.kind === "noop").length,
     queueAgent: operations.filter((op) => op.kind === "queue-agent").length,
@@ -548,6 +606,9 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     skills: input.skills,
     ...(resolvedAgent !== undefined ? { agent: resolvedAgent } : {}),
     components: nextComponents,
+    ...(mirrorPlan !== undefined && Object.keys(mirrorPlan.records).length > 0
+      ? { mirrorConflicts: mirrorPlan.records }
+      : {}),
   };
 
   return {

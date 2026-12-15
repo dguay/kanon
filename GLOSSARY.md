@@ -2,11 +2,11 @@
 
 ## Adoption
 
-The **Adopt as-is** Brownfield Resolution: kanon records the existing repository artifact (for example `biome.json`) in the Manifest under the Component's `brownfield` field and writes nothing that would duplicate or orphan it (no presets, packages, or scripts). Re-runs keep the recorded Adoption without re-prompting.
+The **Adopt as-is** Brownfield Resolution: kanon records the existing repository artifact (for example `biome.json`) in the Manifest under the Component's `brownfield` field and writes nothing that would duplicate or orphan it (no presets, packages, or scripts). Re-runs keep the recorded Adoption without re-prompting. For a Mirror Conflict the same resolution is labeled **Keep mirror local**: the mirror entry stays untouched and is recorded under `mirrorConflicts` in the Manifest.
 
 ## Backup & replace
 
-The Brownfield Resolution that moves (renames, never copies) each existing artifact to `<file>.kanon.bak` before scaffolding kanon's own version, so the tool never sees two competing configs. Backups stay visible to git and the wizard reminds you to review and remove them.
+The Brownfield Resolution that moves (renames, never copies) each existing artifact to `<file>.kanon.bak` before scaffolding kanon's own version, so the tool never sees two competing configs. Backups stay visible to git and the wizard reminds you to review and remove them. For a Mirror Conflict, the mirror entry moves to `<mirror>/<name>.kanon.bak` and kanon's link or copy takes its place.
 
 ## Blueprint
 
@@ -28,6 +28,10 @@ A difference between what `kanon` last wrote (`baseHash` or `syncCommit`) and th
 
 The `.kanon.json` file committed at the target repository root. It records installed Component versions, selected options, tracked file hashes (`baseHash`), owned JSON keys, skill mirrors, and Hybrid Agent Task status.
 
+## Mirror Conflict
+
+A pre-existing entry at a planned skill mirror target (`<mirror>/<skill>` for a skill kanon manages): a real directory or file that is not a byte-identical kanon copy of the canonical skill, or a symlink that does not point at the canonical skill. The planner reports it as a `mirror-conflict` operation, and the applier never touches it until it has an explicit resolution: **Promote to canonical**, **Keep mirror local** (Adoption), or **Backup & replace**. Mirror folder entries for skills kanon does not manage are never inspected.
+
 ## Ownership
 
 The upgrade contract for a tracked file:
@@ -37,7 +41,11 @@ The upgrade contract for a tracked file:
 
 ## Plan
 
-The pure, ordered list of Reconciliation operations (`noop`, `create`, `upgrade`, `conflict`, `adopt`, `replace`, `patch-json`, `patch-marker`, `install-packages`, `mirror-skills`, `queue-agent`, `flag-stale-agent`) computed before writing anything to disk.
+The pure, ordered list of Reconciliation operations (`noop`, `create`, `upgrade`, `conflict`, `local-drift`, `adopt`, `replace`, `mirror-conflict`, `promote-skill`, `patch-json`, `patch-marker`, `install-packages`, `mirror-skills`, `queue-agent`, `flag-stale-agent`) computed before writing anything to disk.
+
+## Promote to canonical
+
+The Mirror Conflict resolution offered when a mirror holds a real skill directory and `.agents/skills/<name>` does not exist yet. The directory is renamed (never copied) into the canonical skills directory, and the mirror is linked or copied back to it. If kanon's own skill files differ from the promoted ones, those files surface as regular conflicts.
 
 ## Stack Adapter
 
