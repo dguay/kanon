@@ -13,6 +13,7 @@ import {
   type AgentSpawnSpec,
 } from "../core/agent-runner.js";
 import { applyPlan } from "../core/applier.js";
+import { detectComponentBrownfield } from "../core/brownfield.js";
 import { inspectRepo } from "../core/inspector.js";
 import { loadManifest } from "../core/manifest.js";
 import { computePlan } from "../core/planner.js";
@@ -21,6 +22,9 @@ import {
   PYRAMID_LAYER_NAMES,
   type AgentRunnerConfig,
   type AgentRunnerId,
+  type BrownfieldChoice,
+  type BrownfieldDetection,
+  type BrownfieldResolution,
   type ComponentId,
   type ConflictResolution,
   type MirrorStrategy,
@@ -161,6 +165,80 @@ function createClackPrompts(): WizardPrompts {
 }
 
 type ReturningAction = "update" | "components" | "settings" | "exit";
+
+function brownfieldOption(
+  resolution: BrownfieldResolution,
+  detection: BrownfieldDetection,
+): SelectOption<BrownfieldResolution> {
+  const recommended = resolution === detection.defaultResolution ? " (Recommended)" : "";
+  switch (resolution) {
+    case "adopt":
+      return {
+        value: "adopt",
+        label: `Adopt as-is${recommended}`,
+        hint: "Keep your config and record it in .kanon.json; skip kanon presets, packages, and scripts",
+      };
+    case "merge":
+      return {
+        value: "merge",
+        label: `Merge/wire preset${recommended}`,
+        hint: "Write kanon presets to wire into your existing config; your config stays untouched",
+      };
+    case "replace":
+      return {
+        value: "replace",
+        label: `Backup & replace${recommended}`,
+        hint: `Move ${detection.replaceablePaths.join(", ")} to *.kanon.bak and scaffold kanon's config`,
+      };
+    default: {
+      const _exhaustive: never = resolution;
+      return _exhaustive;
+    }
+  }
+}
+
+async function promptBrownfield(
+  ui: WizardPrompts,
+  componentId: ComponentId,
+  detection: BrownfieldDetection,
+  recorded: BrownfieldResolution | undefined,
+): Promise<BrownfieldChoice> {
+  const initialValue =
+    recorded !== undefined && detection.resolutions.includes(recorded) ? recorded : detection.defaultResolution;
+  const resolution = await ui.select<BrownfieldResolution>({
+    message: `${componentId}: found existing ${detection.tool} config (${detection.paths.join(", ")}). How should kanon handle it?`,
+    initialValue,
+    options: detection.resolutions.map((r) => brownfieldOption(r, detection)),
+  });
+
+  const mismatch = detection.majorMismatch;
+  if (resolution === "adopt" || mismatch === undefined) {
+    return { resolution };
+  }
+
+  ui.note(
+    `This repo uses ${mismatch.packageName} v${mismatch.installedMajor}, but kanon's preset targets v${mismatch.presetMajor}.\n` +
+      "kanon will not mix majors: upgrade explicitly, or keep your setup with Adopt as-is.",
+    "Major version mismatch",
+  );
+  const guard = await ui.select<"upgrade" | "adopt">({
+    message: `Upgrade ${mismatch.packageName} from v${mismatch.installedMajor} to v${mismatch.presetMajor}, or fall back to Adopt as-is?`,
+    initialValue: "adopt",
+    options: [
+      {
+        value: "upgrade",
+        label: `Upgrade ${mismatch.packageName} to v${mismatch.presetMajor}`,
+        hint: "Installs the preset major; existing rules or plugins may need migration",
+      },
+      {
+        value: "adopt",
+        label: "Fall back to Adopt as-is",
+        hint: "Keep your current config and version; skip kanon presets",
+      },
+    ],
+  });
+  return guard === "upgrade" ? { resolution, upgradeMajor: true } : { resolution: "adopt" };
+}
 
 interface WizardOptions {
   readonly cwd: string;
@@ -525,12 +603,29 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
   }
 
+  // 4b. Brownfield: existing repo equivalents (e.g. a linter config) for new or explicitly reconfigured components.
+  // Installed components keep their recorded decision, so plain re-runs never re-prompt.
+  const brownfieldChoices = new Map<ComponentId, BrownfieldChoice>();
+  for (const id of selectedComponents) {
+    const def = available.find((d) => d.id === id);
+    const prevRecord = manifest?.components[id];
+    if (def === undefined || (prevRecord !== undefined && !pickComponents)) {
+      continue;
+    }
+    const detection = detectComponentBrownfield(def, facts, templatesDir, prevRecord);
+    if (detection === undefined) {
+      continue;
+    }
+    brownfieldChoices.set(id, await promptBrownfield(ui, id, detection, prevRecord?.brownfield?.resolution));
+  }
+
   // 5. Compute and display plan
   const plan = computePlan({
     facts,
     manifest,
     selectedComponents,
     optionsByComponent,
+    brownfieldChoices,
     skills,
     ...(agentConfig !== undefined ? { agent: agentConfig } : {}),
     registry: COMPONENT_REGISTRY,
@@ -549,6 +644,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     plan.counts.upgrade > 0 ||
     plan.counts.patch > 0 ||
     plan.counts.conflict > 0 ||
+    plan.counts.adopt > 0 ||
+    plan.counts.replace > 0 ||
     (!opts.skipInstall && plan.operations.some((op) => op.kind === "install-packages")) ||
     manifest === undefined ||
     reconfigureSettings ||
@@ -616,6 +713,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   // 6. Phase 1: Deterministic apply
   let hadUnresolvedConflicts = false;
   let writtenCount = 0;
+  let backupFiles: readonly string[] = [];
   if (hasDeterministicChanges) {
     const primaryStack = facts.stacks[0] ?? "typescript";
     const stackAdapter = getStackAdapter(primaryStack);
@@ -637,6 +735,7 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     });
     hadUnresolvedConflicts = result.hadUnresolvedConflicts;
     writtenCount = result.writtenFiles.length;
+    backupFiles = result.backupFiles;
   }
 
   // 7. Phase 2: Automated agent execution (per-task validation + retry + syncCommit checkpointing)
@@ -702,6 +801,11 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
   if (agentRunnerToRun === undefined && plan.counts.queueAgent > 0) {
     closing.push(
       `Queued ${plan.counts.queueAgent} repo-specific skill task(s); re-run \`kanon\` or \`/kanon-bootstrap\` when ready.`,
+    );
+  }
+  if (backupFiles.length > 0) {
+    closing.push(
+      `Backed up ${backupFiles.join(", ")}. Review and remove the *.kanon.bak file(s) once nothing else needs them (they are not gitignored).`,
     );
   }
   if (hadUnresolvedConflicts) {

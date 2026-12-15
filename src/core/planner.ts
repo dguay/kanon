@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { backupPathFor, resolveBrownfield } from "./brownfield.js";
 import { countCommitsSince } from "./manifest.js";
 import { applyJsonPatch } from "./patchers/json.js";
 import { applyMarkerPatch } from "./patchers/markers.js";
@@ -10,6 +11,8 @@ import {
   hashContent,
   type AgentRunnerConfig,
   type AgentTaskRecord,
+  type BrownfieldChoice,
+  type BrownfieldRecord,
   type ComponentDefinition,
   type ComponentId,
   type InstalledComponentRecord,
@@ -27,6 +30,8 @@ export interface PlanInput {
   readonly manifest: KanonManifest | undefined;
   readonly selectedComponents: readonly ComponentId[];
   readonly optionsByComponent: ReadonlyMap<ComponentId, Record<string, unknown>>;
+  /** Explicit brownfield resolutions (wizard answers). Omitted Components keep their recorded or default one. */
+  readonly brownfieldChoices?: ReadonlyMap<ComponentId, BrownfieldChoice>;
   readonly skills: SkillsConfig;
   readonly agent?: AgentRunnerConfig;
   readonly registry: readonly ComponentDefinition[];
@@ -96,6 +101,13 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
   for (const def of orderedDefs) {
     const options = resolvedOptions.get(def.id) ?? def.defaultOptions(input.facts);
     const prevComponent = input.manifest?.components[def.id];
+    const brownfield = resolveBrownfield({
+      def,
+      facts: input.facts,
+      templatesDir: input.templatesDir,
+      prevRecord: prevComponent,
+      choice: input.brownfieldChoices?.get(def.id),
+    });
     const blueprint = def.planArtifacts({
       facts: input.facts,
       options,
@@ -103,6 +115,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       selectedComponents: selectedSet,
       allOptions: resolvedOptions,
       templatesDir: input.templatesDir,
+      ...(brownfield !== undefined ? { brownfield: brownfield.record } : {}),
     });
 
     const trackedFiles: Record<string, TrackedFileRecord> = {
@@ -111,6 +124,58 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     const ownedJsonKeys: Record<string, readonly string[]> = {
       ...(prevComponent?.ownedJsonKeys ?? {}),
     };
+
+    // 0. Brownfield: surface adoption and move replaced configs aside before kanon scaffolds its own.
+    let nextBrownfield: BrownfieldRecord | undefined = brownfield?.record;
+    if (brownfield !== undefined) {
+      const { record } = brownfield;
+      const previouslyAdopted = new Set(
+        prevComponent?.brownfield?.resolution === "adopt" ? prevComponent.brownfield.paths : [],
+      );
+      if (record.resolution === "adopt") {
+        for (const adoptedPath of record.paths) {
+          if (!brownfield.fresh || previouslyAdopted.has(adoptedPath)) {
+            operations.push({ kind: "noop", componentId: def.id, path: adoptedPath, reason: "adopted" });
+          } else {
+            operations.push({
+              kind: "adopt",
+              componentId: def.id,
+              path: adoptedPath,
+              tool: record.tool,
+              reason: brownfield.fellBackFromMajorMismatch ? "major-mismatch" : "selected",
+            });
+          }
+        }
+      } else if (record.resolution === "replace" && brownfield.fresh) {
+        const backups: string[] = [];
+        for (const replacedPath of record.paths) {
+          const existing = getCurrentContent(replacedPath);
+          if (existing === undefined || trackedFiles[replacedPath] !== undefined) {
+            continue;
+          }
+          let attempt = 0;
+          while (getCurrentContent(backupPathFor(replacedPath, attempt)) !== undefined) {
+            attempt += 1;
+          }
+          const backupPath = backupPathFor(replacedPath, attempt);
+          operations.push({
+            kind: "replace",
+            componentId: def.id,
+            path: replacedPath,
+            backupPath,
+            tool: record.tool,
+          });
+          virtualFileContents.set(backupPath, existing);
+          virtualFileContents.set(replacedPath, undefined);
+          backups.push(backupPath);
+        }
+        const keptBackups = backups.length > 0 ? backups : (prevComponent?.brownfield?.backups ?? []);
+        nextBrownfield = {
+          ...record,
+          ...(keptBackups.length > 0 ? { backups: keptBackups } : {}),
+        };
+      }
+    }
 
     // 1. Direct desired files (managed | scaffold-once)
     for (const desired of blueprint.files) {
@@ -302,7 +367,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
 
     // 4. Packages to install (deduped, skip already installed)
     for (const pkg of blueprint.packages ?? []) {
-      if (existingDeps.has(pkg.name)) {
+      if (existingDeps.has(pkg.name) && pkg.forceInstall !== true) {
         continue;
       }
       if (pkg.dev) {
@@ -399,6 +464,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
         ? { skillNames: blueprint.skillNames }
         : {}),
       ...(nextAgentTask !== undefined ? { agentTask: nextAgentTask } : {}),
+      ...(nextBrownfield !== undefined ? { brownfield: nextBrownfield } : {}),
     };
   }
 
@@ -462,6 +528,8 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
     upgrade: operations.filter((op) => op.kind === "upgrade").length,
     patch: operations.filter((op) => op.kind === "patch-json" || op.kind === "patch-marker").length,
     conflict: operations.filter((op) => op.kind === "conflict").length,
+    adopt: operations.filter((op) => op.kind === "adopt").length,
+    replace: operations.filter((op) => op.kind === "replace").length,
     localDrift: operations.filter((op) => op.kind === "local-drift").length,
     noop: operations.filter((op) => op.kind === "noop").length,
     queueAgent: operations.filter((op) => op.kind === "queue-agent").length,

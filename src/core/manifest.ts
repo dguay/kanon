@@ -6,6 +6,7 @@ import {
   COMPONENT_IDS,
   MANIFEST_FILENAME,
   SKILL_MIRROR_TARGETS,
+  type BrownfieldRecord,
   type ComponentId,
   type FileHash,
   type InstalledComponentRecord,
@@ -51,6 +52,14 @@ const agentTaskRecordSchema = z.object({
   note: z.string().optional(),
 });
 
+const brownfieldRecordSchema = z.object({
+  resolution: z.enum(["adopt", "merge", "replace"]),
+  tool: z.string().min(1),
+  paths: z.array(z.string()),
+  backups: z.array(z.string()).optional(),
+  upgradeMajor: z.boolean().optional(),
+});
+
 const installedComponentSchema = z.object({
   version: z.string().min(1),
   options: z.record(z.string(), z.unknown()),
@@ -58,6 +67,7 @@ const installedComponentSchema = z.object({
   ownedJsonKeys: z.record(z.string(), z.array(z.string())),
   skillNames: z.array(z.string()).optional(),
   agentTask: agentTaskRecordSchema.optional(),
+  brownfield: brownfieldRecordSchema.optional(),
 });
 
 const manifestSchema = z.object({
@@ -80,6 +90,16 @@ const manifestSchema = z.object({
 
 function isComponentId(value: string): value is ComponentId {
   return COMPONENT_IDS.some((id) => id === value);
+}
+
+function normalizeBrownfieldRecord(raw: z.infer<typeof brownfieldRecordSchema>): BrownfieldRecord {
+  return {
+    resolution: raw.resolution,
+    tool: raw.tool,
+    paths: raw.paths,
+    ...(raw.backups !== undefined ? { backups: raw.backups } : {}),
+    ...(raw.upgradeMajor !== undefined ? { upgradeMajor: raw.upgradeMajor } : {}),
+  };
 }
 
 function normalizeComponentRecord(
@@ -123,6 +143,7 @@ function normalizeComponentRecord(
           },
         }
       : {}),
+    ...(raw.brownfield !== undefined ? { brownfield: normalizeBrownfieldRecord(raw.brownfield) } : {}),
   };
 }
 

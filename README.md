@@ -84,6 +84,16 @@ git diff src/templates/            # Audit changes before committing
 - **`merged`** (`package.json`, `AGENTS.md`, `.gitignore`, PR template, CI workflow): structured JSON key edits or `kanon:begin` / `kanon:end` marker blocks.
 - **`scaffold-once`** (`eslint.config.mjs`, `GLOSSARY.md`, `verify-<app>`, `debug-<app>`, `verification/bombadil/spec.ts`): owned by your repo after creation; repo-specific skills track git drift via `syncCommit`.
 
+## Existing repositories (brownfield)
+
+On first install, `kanon` checks for an equivalent the repo already has. For `lint-rules`, that means `eslint.config.{mjs,js,ts,cjs}`, `.eslintrc*`, `package.json` `eslintConfig`, `biome.json(c)`, or `(.)oxlintrc.json`. You then pick how to handle it:
+
+- **Adopt as-is** (default for Biome, Oxlint, legacy eslintrc): records the config in `.kanon.json`. Nothing else is written: no `.kanon` presets, no extra packages, no `lint` script.
+- **Merge/wire preset** (default for flat ESLint configs): writes the `.kanon` presets and leaves your config untouched.
+- **Backup & replace**: moves the existing config to `<file>.kanon.bak` (not gitignored), scaffolds kanon's `eslint.config.mjs`, and reminds you to review and remove the backups.
+
+If the repo pins an older ESLint major than kanon's preset, choosing Merge/wire or Backup & replace asks you to either upgrade that major explicitly or fall back to Adopt as-is. Plans and `--dry-run` list these decisions as `ADOPT` / `REPLACE`. Re-runs keep the recorded decision without prompting again. To change it, use "Add or change components".
+
 ## Dependencies & curated references
 
 ### `kanon` CLI runtime & build dependencies

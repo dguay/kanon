@@ -7,8 +7,10 @@ import {
   SKILL_MIRROR_TARGETS,
   type DetectedPackageJson,
   type PackageManager,
+  type DetectedToolConfig,
   type RepoFacts,
   type StackId,
+  type ToolConfigKind,
 } from "./types.js";
 
 const packageJsonSchema = z.object({
@@ -16,7 +18,31 @@ const packageJsonSchema = z.object({
   dependencies: z.record(z.string(), z.string()).optional(),
   devDependencies: z.record(z.string(), z.string()).optional(),
   scripts: z.record(z.string(), z.string()).optional(),
+  eslintConfig: z.unknown().optional(),
 });
+
+const versionOnlySchema = z.object({ version: z.string() });
+
+/** Linter config files in the order ESLint/Biome/Oxlint resolve them. */
+const TOOL_CONFIG_FILES: readonly { readonly path: string; readonly kind: ToolConfigKind }[] = [
+  { path: "eslint.config.mjs", kind: "eslint-flat" },
+  { path: "eslint.config.js", kind: "eslint-flat" },
+  { path: "eslint.config.ts", kind: "eslint-flat" },
+  { path: "eslint.config.cjs", kind: "eslint-flat" },
+  { path: ".eslintrc", kind: "eslint-legacy" },
+  { path: ".eslintrc.js", kind: "eslint-legacy" },
+  { path: ".eslintrc.cjs", kind: "eslint-legacy" },
+  { path: ".eslintrc.json", kind: "eslint-legacy" },
+  { path: ".eslintrc.yml", kind: "eslint-legacy" },
+  { path: ".eslintrc.yaml", kind: "eslint-legacy" },
+  { path: "biome.json", kind: "biome" },
+  { path: "biome.jsonc", kind: "biome" },
+  { path: "oxlintrc.json", kind: "oxlint" },
+  { path: ".oxlintrc.json", kind: "oxlint" },
+];
+
+/** Tool packages whose installed semver major is reported in RepoFacts.toolMajors. */
+const PROBED_TOOL_PACKAGES = ["eslint", "@eslint/js", "@biomejs/biome", "oxlint"] as const;
 
 const PROBED_FILES = [
   "package.json",
@@ -49,7 +75,12 @@ const PROBED_FILES = [
 
 const SKILL_DIRS = [".agents/skills", ...SKILL_MIRROR_TARGETS] as const;
 
-function readPackageJson(rootDir: string): DetectedPackageJson | undefined {
+interface ReadPackageJsonResult {
+  readonly packageJson: DetectedPackageJson;
+  readonly hasEslintConfig: boolean;
+}
+
+function readPackageJson(rootDir: string): ReadPackageJsonResult | undefined {
   const pkgPath = resolve(rootDir, "package.json");
   if (!existsSync(pkgPath)) {
     return undefined;
@@ -61,14 +92,76 @@ function readPackageJson(rootDir: string): DetectedPackageJson | undefined {
       return undefined;
     }
     return {
-      name: parsed.data.name,
-      dependencies: parsed.data.dependencies ?? {},
-      devDependencies: parsed.data.devDependencies ?? {},
-      scripts: parsed.data.scripts ?? {},
+      packageJson: {
+        name: parsed.data.name,
+        dependencies: parsed.data.dependencies ?? {},
+        devDependencies: parsed.data.devDependencies ?? {},
+        scripts: parsed.data.scripts ?? {},
+      },
+      hasEslintConfig: parsed.data.eslintConfig !== undefined,
     };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Extracts the semver major from an exact version or a simple range (`10.1.0`, `^9.25.0`, `~8`, `>=9 <10`, `v9`).
+ * Returns undefined for tags, URLs, and workspace protocols (`latest`, `*`, `workspace:*`, `github:...`).
+ */
+export function parseSemverMajor(spec: string): number | undefined {
+  const trimmed = spec.trim().replace(/^npm:(?:@?[^@]+)@/, "");
+  const match = /^(?:[\^~]|>=?|=)?\s*v?(\d+)/.exec(trimmed);
+  if (match?.[1] === undefined) {
+    return undefined;
+  }
+  const major = Number.parseInt(match[1], 10);
+  return Number.isNaN(major) ? undefined : major;
+}
+
+function readInstalledVersion(rootDir: string, packageName: string): string | undefined {
+  const pkgPath = resolve(rootDir, "node_modules", packageName, "package.json");
+  if (!existsSync(pkgPath)) {
+    return undefined;
+  }
+  try {
+    const raw: unknown = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const parsed = versionOnlySchema.safeParse(raw);
+    return parsed.success ? parsed.data.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function detectToolMajors(
+  rootDir: string,
+  packageJson: DetectedPackageJson | undefined,
+): Record<string, number> {
+  const majors: Record<string, number> = {};
+  for (const name of PROBED_TOOL_PACKAGES) {
+    const installed = readInstalledVersion(rootDir, name);
+    const declared = packageJson?.devDependencies[name] ?? packageJson?.dependencies[name];
+    const major =
+      (installed !== undefined ? parseSemverMajor(installed) : undefined) ??
+      (declared !== undefined ? parseSemverMajor(declared) : undefined);
+    if (major !== undefined) {
+      majors[name] = major;
+    }
+  }
+  return majors;
+}
+
+function detectToolConfigs(rootDir: string, hasPackageEslintConfig: boolean): DetectedToolConfig[] {
+  const configs: DetectedToolConfig[] = [];
+  for (const candidate of TOOL_CONFIG_FILES) {
+    if (existsSync(resolve(rootDir, candidate.path))) {
+      configs.push({ path: candidate.path, kind: candidate.kind, location: "file" });
+    }
+  }
+  if (hasPackageEslintConfig) {
+    configs.push({ path: "package.json#eslintConfig", kind: "eslint-legacy", location: "package-json-key" });
+  }
+  return configs;
 }
 
 function detectPackageManager(existingFiles: ReadonlySet<string>): PackageManager {
@@ -129,7 +222,8 @@ export function inspectRepo(rootDir: string): RepoFacts {
     }
   }
 
-  const packageJson = readPackageJson(absRoot);
+  const packageJsonRead = readPackageJson(absRoot);
+  const packageJson = packageJsonRead?.packageJson;
   const allDeps = new Set<string>([
     ...Object.keys(packageJson?.dependencies ?? {}),
     ...Object.keys(packageJson?.devDependencies ?? {}),
@@ -167,5 +261,7 @@ export function inspectRepo(rootDir: string): RepoFacts {
     frameworks,
     existingFiles,
     existingSkillDirs,
+    toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.hasEslintConfig === true),
+    toolMajors: detectToolMajors(absRoot, packageJson),
   };
 }

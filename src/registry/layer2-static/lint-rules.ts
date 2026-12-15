@@ -1,6 +1,16 @@
 import { z } from "zod";
+import { parseSemverMajor } from "../../core/inspector.js";
 import { loadTemplateFile } from "../../core/templates.js";
-import type { ComponentDefinition, DesiredFile, PackageSpec } from "../../core/types.js";
+import type {
+  BrownfieldDetection,
+  BrownfieldResolution,
+  ComponentDefinition,
+  DesiredFile,
+  MajorVersionMismatch,
+  PackageSpec,
+  RepoFacts,
+  ToolConfigKind,
+} from "../../core/types.js";
 import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
@@ -9,6 +19,54 @@ const optionsSchema = z.object({
 });
 
 type LintRulesOptions = z.infer<typeof optionsSchema>;
+
+const LINTER_KINDS: ReadonlySet<ToolConfigKind> = new Set(["eslint-flat", "eslint-legacy", "biome", "oxlint"]);
+
+function eslintMajorMismatch(facts: RepoFacts, templatesDir: string): MajorVersionMismatch | undefined {
+  const installedMajor = facts.toolMajors["eslint"];
+  const presetMajor = parseSemverMajor(presetPackage(templatesDir, "eslint").version);
+  if (installedMajor === undefined || presetMajor === undefined || installedMajor >= presetMajor) {
+    return undefined;
+  }
+  return { packageName: "eslint", installedMajor, presetMajor };
+}
+
+/** Marks preset packages the repo pins at an older major so the planner installs them despite being declared. */
+function withMajorUpgrades(packages: readonly PackageSpec[], facts: RepoFacts): PackageSpec[] {
+  return packages.map((pkg) => {
+    const installedMajor = facts.toolMajors[pkg.name];
+    const presetMajor = parseSemverMajor(pkg.version);
+    return installedMajor !== undefined && presetMajor !== undefined && installedMajor < presetMajor
+      ? { ...pkg, forceInstall: true }
+      : pkg;
+  });
+}
+
+function detectExistingLinter(facts: RepoFacts, templatesDir: string): BrownfieldDetection | undefined {
+  const configs = facts.toolConfigs.filter((cfg) => LINTER_KINDS.has(cfg.kind));
+  if (configs.length === 0) {
+    return undefined;
+  }
+  const paths = configs.map((cfg) => cfg.path);
+  const replaceablePaths = configs.filter((cfg) => cfg.location === "file").map((cfg) => cfg.path);
+  // Only flat ESLint configs can import kanon presets; legacy eslintrc, Biome, and Oxlint default to adoption.
+  const compatible = configs.every((cfg) => cfg.kind === "eslint-flat");
+  const canReplace = replaceablePaths.length === paths.length;
+  const resolutions: BrownfieldResolution[] = [];
+  if (compatible) resolutions.push("merge");
+  resolutions.push("adopt");
+  if (canReplace) resolutions.push("replace");
+  const majorMismatch = eslintMajorMismatch(facts, templatesDir);
+  return {
+    tool: [...new Set(configs.map((cfg) => cfg.kind))].join("+"),
+    paths,
+    replaceablePaths,
+    compatible,
+    resolutions,
+    defaultResolution: compatible ? "merge" : "adopt",
+    ...(majorMismatch !== undefined ? { majorMismatch } : {}),
+  };
+}
 
 export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
   id: "lint-rules",
@@ -26,7 +84,16 @@ export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
       allowUseEffectPaths: ["src/framework/**", "src/hooks/**"],
     };
   },
+  detectBrownfield(ctx) {
+    return detectExistingLinter(ctx.facts, ctx.templatesDir);
+  },
   planArtifacts(ctx) {
+    const resolution = ctx.brownfield?.resolution;
+    if (resolution === "adopt") {
+      // Adopt as-is: no orphaned .kanon presets, no extra linter packages, no package.json script edits.
+      return { files: [] };
+    }
+
     const basePreset = loadTemplateFile(ctx.templatesDir, "presets/ts/eslint.base.mjs");
     const files: DesiredFile[] = [
       {
@@ -79,11 +146,14 @@ export default [
 `;
     }
 
-    files.push({
-      path: "eslint.config.mjs",
-      ownership: "scaffold-once",
-      content: wrapper,
-    });
+    // Merge/wire leaves the existing flat config untouched; a second eslint.config.* would shadow or duplicate it.
+    if (resolution !== "merge") {
+      files.push({
+        path: "eslint.config.mjs",
+        ownership: "scaffold-once",
+        content: wrapper,
+      });
+    }
 
     return {
       files,
@@ -99,7 +169,7 @@ export default [
           ],
         },
       ],
-      packages,
+      packages: ctx.brownfield?.upgradeMajor === true ? withMajorUpgrades(packages, ctx.facts) : packages,
     };
   },
 };

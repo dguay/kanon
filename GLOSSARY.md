@@ -1,8 +1,20 @@
 # Glossary
 
+## Adoption
+
+The **Adopt as-is** Brownfield Resolution: kanon records the existing repository artifact (for example `biome.json`) in the Manifest under the Component's `brownfield` field and writes nothing that would duplicate or orphan it (no presets, packages, or scripts). Re-runs keep the recorded Adoption without re-prompting.
+
+## Backup & replace
+
+The Brownfield Resolution that moves (renames, never copies) each existing artifact to `<file>.kanon.bak` before scaffolding kanon's own version, so the tool never sees two competing configs. Backups stay visible to git and the wizard reminds you to review and remove them.
+
 ## Blueprint
 
 The declarative desired state returned by a Component for a specific repository (`files`, `jsonPatches`, `markerPatches`, `packages`, and optional `agentTask`). Blueprints describe what should exist without touching disk.
+
+## Brownfield Resolution
+
+How a Component treats a pre-existing repository equivalent it detects on first install: `adopt` (Adoption), `merge` (install kanon presets alongside the existing artifact for wiring), or `replace` (Backup & replace). Each Component reports its detection, compatibility, and default resolution through the optional `detectBrownfield` hook; the planner applies the resolution and the major-version guard (merge/replace never mix an older installed major with kanon's preset major without an explicit upgrade).
 
 ## Component
 
@@ -25,7 +37,7 @@ The upgrade contract for a tracked file:
 
 ## Plan
 
-The pure, ordered list of Reconciliation operations (`noop`, `create`, `upgrade`, `conflict`, `patch-json`, `patch-marker`, `install-packages`, `mirror-skills`, `queue-agent`, `flag-stale-agent`) computed before writing anything to disk.
+The pure, ordered list of Reconciliation operations (`noop`, `create`, `upgrade`, `conflict`, `adopt`, `replace`, `patch-json`, `patch-marker`, `install-packages`, `mirror-skills`, `queue-agent`, `flag-stale-agent`) computed before writing anything to disk.
 
 ## Stack Adapter
 

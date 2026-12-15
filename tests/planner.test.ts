@@ -22,6 +22,8 @@ const baseFacts: RepoFacts = {
   frameworks: ["node"],
   existingFiles: new Set(["package.json"]),
   existingSkillDirs: [],
+  toolConfigs: [],
+  toolMajors: {},
 };
 
 const baseSkills: SkillsConfig = {
