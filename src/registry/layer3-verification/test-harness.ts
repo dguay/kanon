@@ -1,10 +1,13 @@
 import { z } from "zod";
+import { staticConfigMergeTask } from "../../core/static-config-merge.js";
 import type {
   ComponentDefinition,
   DesiredFile,
   JsonKeyEdit,
   PackageSpec,
+  ToolConfigKind,
 } from "../../core/types.js";
+import { detectExistingConfig, pickMergeTarget, presetPackages } from "../brownfield-config.js";
 import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
@@ -14,6 +17,49 @@ const optionsSchema = z.object({
 });
 
 type TestHarnessOptions = z.infer<typeof optionsSchema>;
+
+/** Any existing test runner config. Jest is a different tool, so only Vitest configs offer Merge/wire preset. */
+const TEST_RUNNER_KINDS: ReadonlySet<ToolConfigKind> = new Set(["vitest", "jest"]);
+const MERGEABLE_KINDS: ReadonlySet<ToolConfigKind> = new Set(["vitest"]);
+const BASE_PRESET_SPECIFIER = "./.kanon/vitest.base.mjs";
+const MERGE_TASK_VERSION = 1;
+/** Vitest's own config lookup order. */
+const CONFIG_PRECEDENCE = ["vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs"];
+
+/** Managed Vitest preset wired into an existing vitest.config.* via `mergeConfig` (repo settings win). */
+function buildVitestPreset(react: boolean): string {
+  return `// Managed by kanon (test-harness). Wire it into your vitest.config.* with mergeConfig; your own settings win.
+/** @type {import("vitest/config").UserConfig} */
+export const kanonVitestConfig = {
+  test: {
+    environment: "${react ? "jsdom" : "node"}",
+  },
+};
+`;
+}
+
+const VITEST_PRESET_TYPES = `// Managed by kanon (test-harness). Types for ./vitest.base.mjs so TypeScript vitest configs can import it.
+import type { UserConfig } from "vitest/config";
+
+export declare const kanonVitestConfig: UserConfig;
+`;
+
+function vitestMergeSnippet(target: string): string {
+  return [
+    `// 1. Add at the top of ${target}:`,
+    `import { defineConfig, mergeConfig } from "vitest/config";`,
+    `import { kanonVitestConfig } from "${BASE_PRESET_SPECIFIER}";`,
+    "",
+    "// 2. Wrap your existing config so the kanon preset comes first and every existing setting still wins:",
+    "export default mergeConfig(",
+    "  kanonVitestConfig,",
+    "  defineConfig({",
+    "    // ...your existing test options stay here unchanged",
+    "  }),",
+    ");",
+    "",
+  ].join("\n");
+}
 
 function buildVitestConfig(react: boolean): string {
   const include = react ? `["tests/**/*.test.ts", "tests/**/*.test.tsx"]` : `["tests/**/*.test.ts"]`;
@@ -68,19 +114,41 @@ export const testHarnessComponent: ComponentDefinition<TestHarnessOptions> = {
       mutationTesting: false,
     };
   },
+  detectBrownfield(ctx) {
+    return detectExistingConfig({
+      facts: ctx.facts,
+      templatesDir: ctx.templatesDir,
+      kinds: TEST_RUNNER_KINDS,
+      mergeableKinds: MERGEABLE_KINDS,
+      majorGuardPackage: "vitest",
+    });
+  },
   planArtifacts(ctx) {
-    const files: DesiredFile[] = [
-      {
+    if (ctx.brownfield?.resolution === "adopt") {
+      // Adopt as-is (the default for Jest): no Vitest config or packages, and never a mismatched "test": "vitest run".
+      return { files: [] };
+    }
+
+    const files: DesiredFile[] = [];
+    // Merge/wire keeps the existing vitest.config.*; importing the managed preset is queued as a merge task.
+    const mergeTarget = pickMergeTarget(ctx.brownfield, CONFIG_PRECEDENCE);
+    if (mergeTarget === undefined) {
+      files.push({
         path: "vitest.config.ts",
         ownership: "scaffold-once",
         content: buildVitestConfig(ctx.options.react),
-      },
-      {
-        path: "tests/helpers/temp-dir.ts",
-        ownership: "scaffold-once",
-        content: TEMP_DIR_HELPER,
-      },
-    ];
+      });
+    } else {
+      files.push(
+        { path: ".kanon/vitest.base.mjs", ownership: "managed", content: buildVitestPreset(ctx.options.react) },
+        { path: ".kanon/vitest.base.d.mts", ownership: "managed", content: VITEST_PRESET_TYPES },
+      );
+    }
+    files.push({
+      path: "tests/helpers/temp-dir.ts",
+      ownership: "scaffold-once",
+      content: TEMP_DIR_HELPER,
+    });
 
     if (ctx.facts.packageManager === "pnpm") {
       files.push({
@@ -132,13 +200,24 @@ export const testHarnessComponent: ComponentDefinition<TestHarnessOptions> = {
 
     return {
       files,
+      ...(mergeTarget !== undefined
+        ? {
+            agentTask: staticConfigMergeTask({
+              target: mergeTarget,
+              references: [BASE_PRESET_SPECIFIER],
+              snippet: vitestMergeSnippet(mergeTarget),
+              toolLabel: "Vitest config",
+              templateVersion: MERGE_TASK_VERSION,
+            }),
+          }
+        : {}),
       jsonPatches: [
         {
           path: "package.json",
           edits: scriptEdits,
         },
       ],
-      packages,
+      packages: presetPackages(packages, ctx.facts, ctx.brownfield),
     };
   },
 };

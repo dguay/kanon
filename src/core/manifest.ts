@@ -43,6 +43,7 @@ const staticConfigMergeSchema = z.object({
   target: z.string().min(1),
   references: z.array(z.string().min(1)).min(1),
   snippet: z.string(),
+  syntax: z.enum(["js", "shell", "yaml"]).optional(),
 });
 
 const agentTaskRecordSchema = z.object({
@@ -160,6 +161,7 @@ function normalizeComponentRecord(
                     target: raw.agentTask.merge.target,
                     references: raw.agentTask.merge.references,
                     snippet: raw.agentTask.merge.snippet,
+                    ...(raw.agentTask.merge.syntax !== undefined ? { syntax: raw.agentTask.merge.syntax } : {}),
                   },
                 }
               : {}),

@@ -1,17 +1,8 @@
 import { z } from "zod";
-import { parseSemverMajor } from "../../core/inspector.js";
 import { staticConfigMergeTask } from "../../core/static-config-merge.js";
 import { loadTemplateFile } from "../../core/templates.js";
-import type {
-  BrownfieldDetection,
-  BrownfieldResolution,
-  ComponentDefinition,
-  DesiredFile,
-  MajorVersionMismatch,
-  PackageSpec,
-  RepoFacts,
-  ToolConfigKind,
-} from "../../core/types.js";
+import type { ComponentDefinition, DesiredFile, PackageSpec, ToolConfigKind } from "../../core/types.js";
+import { detectExistingConfig, pickMergeTarget, presetPackages } from "../brownfield-config.js";
 import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
@@ -22,26 +13,8 @@ const optionsSchema = z.object({
 type LintRulesOptions = z.infer<typeof optionsSchema>;
 
 const LINTER_KINDS: ReadonlySet<ToolConfigKind> = new Set(["eslint-flat", "eslint-legacy", "biome", "oxlint"]);
-
-function eslintMajorMismatch(facts: RepoFacts, templatesDir: string): MajorVersionMismatch | undefined {
-  const installedMajor = facts.toolMajors["eslint"];
-  const presetMajor = parseSemverMajor(presetPackage(templatesDir, "eslint").version);
-  if (installedMajor === undefined || presetMajor === undefined || installedMajor >= presetMajor) {
-    return undefined;
-  }
-  return { packageName: "eslint", installedMajor, presetMajor };
-}
-
-/** Marks preset packages the repo pins at an older major so the planner installs them despite being declared. */
-function withMajorUpgrades(packages: readonly PackageSpec[], facts: RepoFacts): PackageSpec[] {
-  return packages.map((pkg) => {
-    const installedMajor = facts.toolMajors[pkg.name];
-    const presetMajor = parseSemverMajor(pkg.version);
-    return installedMajor !== undefined && presetMajor !== undefined && installedMajor < presetMajor
-      ? { ...pkg, forceInstall: true }
-      : pkg;
-  });
-}
+/** Only flat ESLint configs can import kanon presets; legacy eslintrc, Biome, and Oxlint default to adoption. */
+const MERGEABLE_KINDS: ReadonlySet<ToolConfigKind> = new Set(["eslint-flat"]);
 
 const BASE_PRESET_SPECIFIER = "./.kanon/eslint.base.mjs";
 const REACT_PRESET_SPECIFIER = "./.kanon/eslint.react.mjs";
@@ -56,10 +29,6 @@ const FLAT_CONFIG_PRECEDENCE = [
   "eslint.config.mts",
   "eslint.config.cts",
 ];
-
-function pickFlatConfigTarget(paths: readonly string[]): string | undefined {
-  return FLAT_CONFIG_PRECEDENCE.find((candidate) => paths.includes(candidate)) ?? paths[0];
-}
 
 /** Exact copy-paste snippet that wires the kanon presets into an existing flat config. */
 function eslintMergeSnippet(target: string, options: LintRulesOptions): string {
@@ -87,32 +56,6 @@ function eslintMergeSnippet(target: string, options: LintRulesOptions): string {
   ].join("\n");
 }
 
-function detectExistingLinter(facts: RepoFacts, templatesDir: string): BrownfieldDetection | undefined {
-  const configs = facts.toolConfigs.filter((cfg) => LINTER_KINDS.has(cfg.kind));
-  if (configs.length === 0) {
-    return undefined;
-  }
-  const paths = configs.map((cfg) => cfg.path);
-  const replaceablePaths = configs.filter((cfg) => cfg.location === "file").map((cfg) => cfg.path);
-  // Only flat ESLint configs can import kanon presets; legacy eslintrc, Biome, and Oxlint default to adoption.
-  const compatible = configs.every((cfg) => cfg.kind === "eslint-flat");
-  const canReplace = replaceablePaths.length === paths.length;
-  const resolutions: BrownfieldResolution[] = [];
-  if (compatible) resolutions.push("merge");
-  resolutions.push("adopt");
-  if (canReplace) resolutions.push("replace");
-  const majorMismatch = eslintMajorMismatch(facts, templatesDir);
-  return {
-    tool: [...new Set(configs.map((cfg) => cfg.kind))].join("+"),
-    paths,
-    replaceablePaths,
-    compatible,
-    resolutions,
-    defaultResolution: compatible ? "merge" : "adopt",
-    ...(majorMismatch !== undefined ? { majorMismatch } : {}),
-  };
-}
-
 export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
   id: "lint-rules",
   layer: 2,
@@ -130,7 +73,13 @@ export const lintRulesComponent: ComponentDefinition<LintRulesOptions> = {
     };
   },
   detectBrownfield(ctx) {
-    return detectExistingLinter(ctx.facts, ctx.templatesDir);
+    return detectExistingConfig({
+      facts: ctx.facts,
+      templatesDir: ctx.templatesDir,
+      kinds: LINTER_KINDS,
+      mergeableKinds: MERGEABLE_KINDS,
+      majorGuardPackage: "eslint",
+    });
   },
   planArtifacts(ctx) {
     const resolution = ctx.brownfield?.resolution;
@@ -193,7 +142,7 @@ export default [
 
     // Merge/wire leaves the existing flat config untouched; a second eslint.config.* would shadow or duplicate it.
     // Wiring the presets into that config is queued as a static-config merge Agent Task instead.
-    const mergeTarget = resolution === "merge" ? pickFlatConfigTarget(ctx.brownfield?.paths ?? []) : undefined;
+    const mergeTarget = pickMergeTarget(ctx.brownfield, FLAT_CONFIG_PRECEDENCE);
     if (resolution !== "merge") {
       files.push({
         path: "eslint.config.mjs",
@@ -227,7 +176,7 @@ export default [
           ],
         },
       ],
-      packages: ctx.brownfield?.upgradeMajor === true ? withMajorUpgrades(packages, ctx.facts) : packages,
+      packages: presetPackages(packages, ctx.facts, ctx.brownfield),
     };
   },
 };

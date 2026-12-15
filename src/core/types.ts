@@ -100,10 +100,23 @@ export interface DetectedPackageJson {
 }
 
 /**
- * Kinds of pre-existing tool configuration the inspector recognizes. Later Components extend this union
- * with their own tools (tsconfig, knip, dependency-cruiser, ...).
+ * Kinds of pre-existing tool configuration the inspector recognizes (one shared detection table in `inspector.ts`).
+ * Each static Component's brownfield hook claims the kinds it would otherwise duplicate.
  */
-export type ToolConfigKind = "eslint-flat" | "eslint-legacy" | "biome" | "oxlint";
+export type ToolConfigKind =
+  | "eslint-flat"
+  | "eslint-legacy"
+  | "biome"
+  | "oxlint"
+  | "tsconfig"
+  | "dependency-cruiser"
+  | "dependency-cruiser-json"
+  | "knip"
+  | "knip-json"
+  | "check-script"
+  | "vitest"
+  | "jest"
+  | "ast-grep";
 
 export interface DetectedToolConfig {
   /** Repo-relative file path, or `package.json#<key>` for configs embedded in package.json. */
@@ -233,7 +246,14 @@ export interface StaticConfigMergeSpec {
   readonly references: readonly string[];
   /** Copy-paste import/extend snippet shown to users who wire the preset by hand. */
   readonly snippet: string;
+  /**
+   * How `target` references the preset: `js` (default; a string literal in JS/TS/JSON(C)), `shell` (a command word in a
+   * POSIX shell script, e.g. `./.kanon/run-gate.sh`), or `yaml` (a scalar value, e.g. a `ruleDirs` entry).
+   */
+  readonly syntax?: MergeReferenceSyntax;
 }
+
+export type MergeReferenceSyntax = "js" | "shell" | "yaml";
 
 export interface AgentTaskSpec {
   readonly generatorSkill: string;
