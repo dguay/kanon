@@ -2,10 +2,11 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import type { WizardPrompts } from "../../src/cli/wizard.js";
 import { runCli } from "../../src/cli/index.js";
-import { buildAgentPlan } from "../../src/core/agent-bridge.js";
+import { buildAgentPlan, completeAgentTask } from "../../src/core/agent-bridge.js";
 import { buildTaskPrompt, type AgentRunOutput, type AgentSpawnSpec } from "../../src/core/agent-runner.js";
 import { inspectRepo } from "../../src/core/inspector.js";
 import { loadManifest } from "../../src/core/manifest.js";
@@ -389,5 +390,140 @@ describe("brownfield adoption & merge across the remaining static Components", (
     });
     expect(existsSync(join(repo, ".kanon/tsconfig.base.json"))).toBe(false);
     expect(readFileSync(join(repo, "tsconfig.json"), "utf8")).toBe(EXISTING["tsconfig.json"]);
+  });
+
+  it("package.json#scripts.check Merge/wire: keeps scripts.check intact, warns in doctor, enforces both targets, and auto-completes once wired", async () => {
+    const doctorSchema = z.object({
+      checks: z.array(z.object({ name: z.string(), status: z.enum(["green", "yellow", "red"]), detail: z.string() })),
+    });
+    const runDoctorJson = async (repo: string) => {
+      const chunks: string[] = [];
+      const spy = vi.spyOn(console, "log").mockImplementation((value: unknown) => {
+        chunks.push(String(value));
+      });
+      try {
+        const code = await runCli(["doctor", "--json", "--cwd", repo]);
+        return { code, report: doctorSchema.parse(JSON.parse(chunks.join("\n"))) };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    const existingScript = "pnpm test && pnpm typecheck && pnpm build";
+    const repo = createRepo({}, { scripts: { check: existingScript } });
+
+    const first = recorder(undefined, ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS, "--no-agent"], { prompts: first.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(first.brownfieldDefaults.get("check-gate")).toBe("merge");
+    expect(existsSync(join(repo, ".kanon/run-gate.sh"))).toBe(true);
+    expect(existsSync(join(repo, "check.sh"))).toBe(true);
+    expect(readPkg(repo)).toMatchObject({ scripts: { check: existingScript } });
+
+    const manifest = loadManifest(repo);
+    expect(manifest?.components["check-gate"]?.agentTask?.merge).toMatchObject({
+      target: "package.json",
+      references: ["./check.sh"],
+      syntax: "package-script",
+      extraTargets: [{ target: "check.sh", references: ["./.kanon/run-gate.sh"], syntax: "shell" }],
+    });
+
+    // Doctor warns about the split-brain scripts.check without failing exit code.
+    const doctorBefore = await runDoctorJson(repo);
+    expect(doctorBefore.code).toBe(0);
+    expect(doctorBefore.report.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "Canonical gate (./check.sh)", status: "green" }),
+        expect.objectContaining({ name: "Package script (scripts.check)", status: "yellow" }),
+      ]),
+    );
+
+    // Completion is refused while scripts.check is still unwired.
+    expect(() => completeAgentTask({ rootDir: repo, componentId: "check-gate" })).toThrow(/scripts\.check does not run/);
+
+    // Wiring package.json while dropping ./.kanon/run-gate.sh from check.sh is also refused (extraTargets guard).
+    const pkgBefore = readFileSync(join(repo, "package.json"), "utf8");
+    const checkShBefore = readFileSync(join(repo, "check.sh"), "utf8");
+    writeFileSync(join(repo, "package.json"), pkgBefore.replace(existingScript, "./check.sh"));
+    writeFileSync(join(repo, "check.sh"), "#!/bin/sh\npnpm build\n");
+    expect(() => completeAgentTask({ rootDir: repo, componentId: "check-gate" })).toThrow(/check\.sh does not run/);
+
+    // Restoring ./.kanon/run-gate.sh alongside pnpm build in check.sh makes doctor green and auto-completes on next run.
+    writeFileSync(join(repo, "check.sh"), `${checkShBefore}\npnpm build\n`);
+    commitAll(repo, "wire scripts.check and preserve build in check.sh");
+
+    const doctorAfter = await runDoctorJson(repo);
+    expect(doctorAfter.code).toBe(0);
+    expect(doctorAfter.report.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "Canonical gate (./check.sh)", status: "green" }),
+        expect.objectContaining({ name: "Package script (scripts.check)", status: "green" }),
+      ]),
+    );
+
+    const wired = recorder(undefined, ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS], { prompts: wired.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(loadManifest(repo)?.components["check-gate"]?.agentTask).toMatchObject({
+      status: "completed",
+      note: "Wiring detected in existing config by kanon",
+    });
+
+    // Re-running after completion performs zero mutations.
+    const settled = snapshot(repo);
+    const after = recorder(undefined, ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS], { prompts: after.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(snapshot(repo)).toEqual(settled);
+  });
+
+  it("package.json#scripts.check Adopt as-is: writes nothing and keeps kanon doctor green", async () => {
+    const doctorSchema = z.object({
+      checks: z.array(z.object({ name: z.string(), status: z.enum(["green", "yellow", "red"]), detail: z.string() })),
+    });
+    const repo = createRepo({}, { scripts: { check: "bun run test && bun run build" } });
+
+    const first = recorder("adopt", ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS, "--no-agent"], { prompts: first.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(existsSync(join(repo, "check.sh"))).toBe(false);
+    expect(existsSync(join(repo, ".kanon/run-gate.sh"))).toBe(false);
+    expect(readPkg(repo)).toMatchObject({ scripts: { check: "bun run test && bun run build" } });
+
+    const chunks: string[] = [];
+    const spy = vi.spyOn(console, "log").mockImplementation((value: unknown) => {
+      chunks.push(String(value));
+    });
+    let code = 1;
+    try {
+      code = await runCli(["doctor", "--json", "--cwd", repo]);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).toBe(0);
+    const report = doctorSchema.parse(JSON.parse(chunks.join("\n")));
+    expect(report.checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "Canonical gate (package.json scripts.check)", status: "green" }),
+      ]),
+    );
+  });
+
+  it("both check.sh and non-check.sh scripts.check: requires wiring both before auto-completing", async () => {
+    const repo = createRepo({ "check.sh": EXISTING["check.sh"] }, { scripts: { check: "pnpm build" } });
+
+    const first = recorder(undefined, ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS, "--no-agent"], { prompts: first.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(readFileSync(join(repo, "check.sh"), "utf8")).toBe(EXISTING["check.sh"]);
+    expect(readPkg(repo)).toMatchObject({ scripts: { check: "pnpm build" } });
+
+    // Wiring only check.sh leaves the task pending because scripts.check still does not invoke ./check.sh.
+    writeFileSync(join(repo, "check.sh"), WIRED["check.sh"]);
+    commitAll(repo, "wire check.sh only");
+    expect(() => completeAgentTask({ rootDir: repo, componentId: "check-gate" })).toThrow(/scripts\.check does not run/);
+
+    // Wiring package.json scripts.check completes the task automatically on the next kanon run.
+    const pkgText = readFileSync(join(repo, "package.json"), "utf8");
+    writeFileSync(join(repo, "package.json"), pkgText.replace('"pnpm build"', '"./check.sh"'));
+    commitAll(repo, "wire scripts.check");
+    const wired = recorder(undefined, ["check-gate"]);
+    expect(await runCli(["--cwd", repo, ...ARGS], { prompts: wired.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(loadManifest(repo)?.components["check-gate"]?.agentTask?.status).toBe("completed");
   });
 });

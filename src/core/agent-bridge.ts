@@ -152,7 +152,7 @@ export function completeAgentTask(options: CompleteAgentTaskOptions): CompleteAg
   }
 
   if (task.merge !== undefined && options.skipPathCheck !== true) {
-    const validation = validateStaticConfigMerge(readMergeTarget(options.rootDir, task.merge), task.merge);
+    const validation = validateMergeTarget(options.rootDir, task.merge);
     if (!validation.ok) {
       throw new Error(`Cannot complete "${options.componentId}": ${validation.errors.join("; ")}`);
     }
@@ -199,17 +199,23 @@ export function completeAgentTask(options: CompleteAgentTaskOptions): CompleteAg
   };
 }
 
-function readMergeTarget(rootDir: string, merge: StaticConfigMergeSpec): string | undefined {
-  const abs = resolve(rootDir, merge.target);
+function readTargetFile(rootDir: string, target: string): string | undefined {
+  const abs = resolve(rootDir, target);
   return existsSync(abs) ? readFileSync(abs, "utf8") : undefined;
 }
 
-/** Deterministic check that a static-config merge target on disk references every expected `.kanon/...` preset. */
+/** Deterministic check that every static-config merge target on disk references its expected `.kanon/...` preset(s). */
 export function validateMergeTarget(
   rootDir: string,
   merge: StaticConfigMergeSpec,
 ): { readonly ok: boolean; readonly errors: readonly string[] } {
-  return validateStaticConfigMerge(readMergeTarget(rootDir, merge), merge);
+  const targets = [merge, ...(merge.extraTargets ?? [])];
+  const errors: string[] = [];
+  for (const item of targets) {
+    const check = validateStaticConfigMerge(readTargetFile(rootDir, item.target), item);
+    errors.push(...check.errors);
+  }
+  return { ok: errors.length === 0, errors };
 }
 
 /**

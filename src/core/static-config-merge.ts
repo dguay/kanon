@@ -1,4 +1,11 @@
-import type { AgentTaskSpec, MergeReferenceSyntax, StaticConfigMergeSpec } from "./types.js";
+import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import { z } from "zod";
+import type {
+  AgentTaskSpec,
+  MergeReferenceSyntax,
+  StaticConfigMergeSpec,
+  StaticConfigMergeTarget,
+} from "./types.js";
 
 /**
  * Static-config merge tasks ride the Hybrid Agent Task bridge (ADR 0001): they are queued in `.kanon.json`, picked up by
@@ -20,7 +27,13 @@ interface StaticConfigMergeTaskInput {
   readonly templateVersion: number;
   /** How `target` references the preset; defaults to `js` (string literals). */
   readonly syntax?: MergeReferenceSyntax;
+  /** Optional companion files that must also be wired (or kept wired) by the same merge task. */
+  readonly extraTargets?: readonly StaticConfigMergeTarget[];
 }
+
+const packageScriptsSchema = z.object({
+  scripts: z.object({ check: z.string() }).optional(),
+});
 
 /** Verbs used in proof standards and validation errors for each reference syntax. */
 function referenceVerb(syntax: MergeReferenceSyntax | undefined): { readonly does: string; readonly doesNot: string } {
@@ -29,6 +42,8 @@ function referenceVerb(syntax: MergeReferenceSyntax | undefined): { readonly doe
       return { does: "runs", doesNot: "does not run" };
     case "yaml":
       return { does: "lists", doesNot: "does not list" };
+    case "package-script":
+      return { does: "scripts.check runs", doesNot: "scripts.check does not run" };
     case "js":
     case undefined:
       return { does: "imports or extends", doesNot: "does not import or extend" };
@@ -42,12 +57,14 @@ function referenceVerb(syntax: MergeReferenceSyntax | undefined): { readonly doe
 /** Builds the Blueprint `agentTask` for a Merge/wire preset resolution. Reusable by every static Component. */
 export function staticConfigMergeTask(input: StaticConfigMergeTaskInput): AgentTaskSpec {
   const refs = input.references.join(", ");
+  const extraTargets = input.extraTargets !== undefined && input.extraTargets.length > 0 ? input.extraTargets : undefined;
+  const expectedPaths = [input.target, ...(extraTargets ?? []).map((extra) => extra.target)];
   return {
     generatorSkill: STATIC_CONFIG_MERGE_SKILL,
     maintainSkill: undefined,
     templateVersion: input.templateVersion,
-    expectedPaths: [input.target],
-    defaultCoveredPaths: [input.target],
+    expectedPaths,
+    defaultCoveredPaths: expectedPaths,
     summary: `Wire ${refs} into the existing ${input.toolLabel} ${input.target} while preserving every existing repo rule`,
     proofStandard:
       `${input.target} ${referenceVerb(input.syntax).does} ${refs} (kanon presets first, then every pre-existing repo rule, ` +
@@ -57,6 +74,7 @@ export function staticConfigMergeTask(input: StaticConfigMergeTaskInput): AgentT
       references: input.references,
       snippet: input.snippet,
       ...(input.syntax !== undefined && input.syntax !== "js" ? { syntax: input.syntax } : {}),
+      ...(extraTargets !== undefined ? { extraTargets } : {}),
     },
   };
 }
@@ -141,6 +159,20 @@ function normalizePathWord(word: string): string {
   return word.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 }
 
+function shellScriptInvokesExactCommand(script: string, command: string): boolean {
+  const wanted = normalizePathWord(command);
+  const words = collectWords(script, ";&|()`").map(normalizePathWord);
+  return words.some((word) => word === wanted);
+}
+
+/** True when a package.json `scripts.check` command invokes the root `./check.sh` gate script. */
+export function scriptInvokesCheckGate(script: string | undefined): boolean {
+  if (script === undefined) {
+    return false;
+  }
+  return shellScriptInvokesExactCommand(script, "./check.sh");
+}
+
 function referencesIn(content: string, syntax: MergeReferenceSyntax | undefined): (ref: string) => boolean {
   switch (syntax) {
     case "shell": {
@@ -154,6 +186,19 @@ function referencesIn(content: string, syntax: MergeReferenceSyntax | undefined)
     case "yaml": {
       const words = new Set(collectWords(content, ",[]{}").map(normalizePathWord));
       return (ref) => words.has(normalizePathWord(ref));
+    }
+    case "package-script": {
+      const parseErrors: ParseError[] = [];
+      const raw: unknown = parseJsonc(content, parseErrors);
+      if (parseErrors.length > 0) {
+        return () => false;
+      }
+      const parsed = packageScriptsSchema.safeParse(raw);
+      const checkScript = parsed.success ? parsed.data.scripts?.check : undefined;
+      if (checkScript === undefined) {
+        return () => false;
+      }
+      return (ref) => shellScriptInvokesExactCommand(checkScript, ref);
     }
     case "js":
     case undefined: {
@@ -170,7 +215,7 @@ function referencesIn(content: string, syntax: MergeReferenceSyntax | undefined)
 /** References from `merge.references` that `content` (the target config) does not yet reference. */
 export function missingMergeReferences(
   content: string | undefined,
-  merge: StaticConfigMergeSpec,
+  merge: Pick<StaticConfigMergeSpec, "references" | "syntax">,
 ): readonly string[] {
   if (content === undefined) {
     return merge.references;
@@ -179,10 +224,10 @@ export function missingMergeReferences(
   return merge.references.filter((ref) => !has(ref));
 }
 
-/** Deterministic validator for a static-config merge task; `content` is the target config (undefined when missing). */
+/** Deterministic validator for one static-config merge target; `content` is the target config (undefined when missing). */
 export function validateStaticConfigMerge(
   content: string | undefined,
-  merge: StaticConfigMergeSpec,
+  merge: Pick<StaticConfigMergeSpec, "target" | "references" | "syntax">,
 ): { readonly ok: boolean; readonly errors: readonly string[] } {
   if (content === undefined) {
     return { ok: false, errors: [`Existing config is missing: ${merge.target} (it must be kept, not deleted)`] };

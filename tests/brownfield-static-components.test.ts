@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveBrownfield } from "../src/core/brownfield.js";
 import { inspectRepo } from "../src/core/inspector.js";
 import { computePlan } from "../src/core/planner.js";
-import { validateStaticConfigMerge } from "../src/core/static-config-merge.js";
+import { scriptInvokesCheckGate, validateStaticConfigMerge } from "../src/core/static-config-merge.js";
 import { resolveTemplatesDir } from "../src/core/templates.js";
 import type {
   BrownfieldChoice,
@@ -223,6 +223,26 @@ describe("inspectRepo shared detection table", () => {
       "@ast-grep/cli": 0,
     });
   });
+
+  it("flags package.json#scripts.check only when scripts.check does not already invoke ./check.sh", () => {
+    const inspectPkg = (scripts: Record<string, string>) => {
+      const dir = mkdtempSync(join(tmpdir(), "kanon-inspect-pkg-check-"));
+      tempDirs.push(dir);
+      writeFileSync(join(dir, "package.json"), JSON.stringify({ name: "pkg-check", scripts }));
+      return inspectRepo(dir).toolConfigs;
+    };
+
+    expect(inspectPkg({ check: "bun run test && bun run typecheck && bun run build" })).toEqual([
+      cfg("package.json#scripts.check", "check-script"),
+    ]);
+    expect(inspectPkg({ check: "scripts/check.sh" })).toEqual([
+      cfg("package.json#scripts.check", "check-script"),
+    ]);
+    expect(inspectPkg({ check: "./check.sh" })).toEqual([]);
+    expect(inspectPkg({ check: "sh ./check.sh" })).toEqual([]);
+    expect(inspectPkg({ check: "./check.sh && bun run build" })).toEqual([]);
+    expect(inspectPkg({ test: "vitest run" })).toEqual([]);
+  });
 });
 
 describe("static Component brownfield detection defaults", () => {
@@ -389,6 +409,64 @@ describe("static Component brownfield planning", () => {
     expect(opsOf(result.operations, "replace").map((op) => op.backupPath)).toEqual(["jest.config.ts.kanon.bak"]);
     expect(opsOf(result.operations, "create").map((op) => op.path)).toContain("vitest.config.ts");
   });
+
+  it("check-gate detects package.json#scripts.check: offers merge/adopt only, leaves package.json untouched on merge, and scaffolds check.sh", () => {
+    const pkgCheck = cfg("package.json#scripts.check", "check-script");
+    const pkgContent = '{\n  "name": "app",\n  "scripts": {\n    "check": "bun run test && bun run build"\n  }\n}\n';
+    const facts = makeFacts([pkgCheck], {
+      packageJson: { name: "app", dependencies: {}, devDependencies: {}, scripts: { check: "bun run test && bun run build" } },
+    });
+
+    const detection = component("check-gate").detectBrownfield?.({ facts, templatesDir });
+    expect(detection).toMatchObject({
+      tool: "check-script",
+      paths: ["package.json#scripts.check"],
+      replaceablePaths: [],
+      compatible: true,
+      resolutions: ["merge", "adopt"],
+      defaultResolution: "merge",
+    });
+
+    const merged = plan("check-gate", facts, { "package.json": pkgContent });
+    expect(opsOf(merged.operations, "create").map((op) => op.path)).toEqual([".kanon/run-gate.sh", "check.sh"]);
+    expect(opsOf(merged.operations, "patch-json")).toEqual([]);
+    const queued = opsOf(merged.operations, "queue-agent");
+    expect(queued).toHaveLength(1);
+    const merge = queued[0]?.task.merge;
+    expect(merge).toMatchObject({
+      target: "package.json",
+      references: ["./check.sh"],
+      syntax: "package-script",
+      extraTargets: [{ target: "check.sh", references: ["./.kanon/run-gate.sh"], syntax: "shell" }],
+    });
+    expect(queued[0]?.task.expectedPaths).toEqual(["package.json", "check.sh"]);
+    if (merge === undefined) throw new Error("missing merge spec");
+    expect(validateStaticConfigMerge(merge.snippet, merge).ok).toBe(true);
+    expect(validateStaticConfigMerge(pkgContent, merge).ok).toBe(false);
+
+    const adopted = plan("check-gate", facts, { "package.json": pkgContent }, { resolution: "adopt" });
+    expect(opsOf(adopted.operations, "create")).toEqual([]);
+    expect(opsOf(adopted.operations, "patch-json")).toEqual([]);
+    expect(opsOf(adopted.operations, "queue-agent")).toEqual([]);
+  });
+
+  it("check-gate queues a combined merge task when both check.sh and non-check.sh scripts.check exist", () => {
+    const facts = makeFacts([cfg("check.sh", "check-script"), cfg("package.json#scripts.check", "check-script")], {
+      packageJson: { name: "app", dependencies: {}, devDependencies: {}, scripts: { check: "pnpm build" } },
+    });
+    const merged = plan("check-gate", facts, { "check.sh": "#!/bin/sh\npnpm test\n" });
+    expect(opsOf(merged.operations, "create").map((op) => op.path)).toEqual([".kanon/run-gate.sh"]);
+    expect(opsOf(merged.operations, "patch-json")).toEqual([]);
+    const merge = opsOf(merged.operations, "queue-agent")[0]?.task.merge;
+    expect(merge).toMatchObject({
+      target: "check.sh",
+      references: ["./.kanon/run-gate.sh"],
+      syntax: "shell",
+      extraTargets: [{ target: "package.json", references: ["./check.sh"], syntax: "package-script" }],
+    });
+    if (merge === undefined) throw new Error("missing merge spec");
+    expect(validateStaticConfigMerge(merge.snippet, merge).ok).toBe(true);
+  });
 });
 
 describe("static-config merge validator syntaxes", () => {
@@ -414,6 +492,30 @@ describe("static-config merge validator syntaxes", () => {
     expect(validateStaticConfigMerge("ruleDirs:\n  - rules\n  # - .kanon/codemods\n", sg).ok).toBe(false);
     expect(validateStaticConfigMerge("ruleDirs:\n  - .kanon/codemods-old\n", sg).errors).toEqual([
       'sgconfig.yml does not list the kanon preset ".kanon/codemods"',
+    ]);
+  });
+
+  it("package-script: accepts scripts.check invoking ./check.sh and rejects other scripts, comments, or subfolders", () => {
+    const pkgGate: StaticConfigMergeSpec = {
+      target: "package.json",
+      references: ["./check.sh"],
+      snippet: "",
+      syntax: "package-script",
+    };
+    expect(scriptInvokesCheckGate("./check.sh")).toBe(true);
+    expect(scriptInvokesCheckGate("sh ./check.sh")).toBe(true);
+    expect(scriptInvokesCheckGate("bash check.sh && pnpm build")).toBe(true);
+    expect(scriptInvokesCheckGate("scripts/check.sh")).toBe(false);
+    expect(scriptInvokesCheckGate(undefined)).toBe(false);
+
+    expect(validateStaticConfigMerge('{"scripts":{"check":"./check.sh"}}\n', pkgGate).ok).toBe(true);
+    expect(validateStaticConfigMerge('{"scripts":{"check":"sh ./check.sh && bun run build"}}\n', pkgGate).ok).toBe(true);
+    expect(validateStaticConfigMerge('{\n  // "scripts": { "check": "./check.sh" }\n  "scripts": { "check": "bun test" }\n}\n', pkgGate).ok).toBe(false);
+    expect(validateStaticConfigMerge('{"scripts":{"other":"./check.sh","check":"bun test"}}\n', pkgGate).ok).toBe(false);
+    expect(validateStaticConfigMerge('{"scripts":{"check":"scripts/check.sh"}}\n', pkgGate).ok).toBe(false);
+    expect(validateStaticConfigMerge("not json", pkgGate).ok).toBe(false);
+    expect(validateStaticConfigMerge('{"scripts":{"check":"bun test && bun run build"}}\n', pkgGate).errors).toEqual([
+      'package.json scripts.check does not run the kanon preset "./check.sh"',
     ]);
   });
 });

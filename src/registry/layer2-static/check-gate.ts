@@ -8,7 +8,7 @@ import type {
   PackageManager,
   ToolConfigKind,
 } from "../../core/types.js";
-import { detectExistingConfig, pickMergeTarget } from "../brownfield-config.js";
+import { detectExistingConfig } from "../brownfield-config.js";
 
 const optionsSchema = z.object({
   includeCiWorkflow: z.boolean(),
@@ -19,12 +19,37 @@ type CheckGateOptions = z.infer<typeof optionsSchema>;
 
 const GATE_KINDS: ReadonlySet<ToolConfigKind> = new Set(["check-script"]);
 const RUNNER_PATH = "./.kanon/run-gate.sh";
+const CHECK_SH_PATH = "./check.sh";
+const PKG_CHECK_PATH = "package.json#scripts.check";
 const MERGE_TASK_VERSION = 1;
 
 function gateMergeSnippet(target: string): string {
   return [
     `# Add this line to ${target} (after \`set -e\` / \`cd "$(dirname "$0")"\`), next to your existing checks:`,
     RUNNER_PATH,
+    "",
+  ].join("\n");
+}
+
+function pkgCheckMergeSnippet(): string {
+  return [
+    "// 1. In package.json, point scripts.check at ./check.sh:",
+    "{",
+    '  "scripts": {',
+    '    "check": "./check.sh"',
+    "  }",
+    "}",
+    "// 2. Move any extra commands from your previous scripts.check (for example build) into check.sh below ./.kanon/run-gate.sh.",
+    "",
+  ].join("\n");
+}
+
+function bothGateMergeSnippet(target: string): string {
+  return [
+    `# 1. In ${target} (after \`set -e\` / \`cd "$(dirname "$0")"\`), run kanon's managed gate:`,
+    RUNNER_PATH,
+    "",
+    '# 2. In package.json, point scripts.check at "./check.sh" and move any extra commands from the old scripts.check into check.sh.',
     "",
   ].join("\n");
 }
@@ -121,6 +146,10 @@ cd "$(dirname "$0")"
 # Add custom repository-specific checks below. Upgrading kanon updates .kanon/run-gate.sh without touching this file.
 `;
 
+    const isMerge = resolution === "merge";
+    const hasExistingCheckSh = isMerge && ctx.brownfield?.paths.includes("check.sh") === true;
+    const hasExistingPkgCheck = isMerge && ctx.brownfield?.paths.includes(PKG_CHECK_PATH) === true;
+
     // Adopt as-is keeps the existing gate untouched: no orphaned .kanon/run-gate.sh and no check script edits.
     const files: DesiredFile[] =
       resolution === "adopt"
@@ -133,9 +162,8 @@ cd "$(dirname "$0")"
               executable: true,
             },
           ];
-    // Merge/wire keeps the existing check.sh; invoking the managed runner from it is queued as a merge task.
-    const mergeTarget = pickMergeTarget(ctx.brownfield, ["check.sh"]);
-    if (resolution !== "adopt" && mergeTarget === undefined) {
+    // Merge/wire keeps an existing check.sh untouched; when only package.json#scripts.check existed, scaffold check.sh.
+    if (resolution !== "adopt" && !hasExistingCheckSh) {
       files.push({
         path: "check.sh",
         ownership: "scaffold-once",
@@ -156,23 +184,36 @@ cd "$(dirname "$0")"
         ]
       : [];
 
+    const agentTask = hasExistingCheckSh
+      ? staticConfigMergeTask({
+          target: "check.sh",
+          references: [RUNNER_PATH],
+          snippet: hasExistingPkgCheck ? bothGateMergeSnippet("check.sh") : gateMergeSnippet("check.sh"),
+          toolLabel: "gate script",
+          templateVersion: MERGE_TASK_VERSION,
+          syntax: "shell",
+          ...(hasExistingPkgCheck
+            ? { extraTargets: [{ target: "package.json", references: [CHECK_SH_PATH], syntax: "package-script" }] }
+            : {}),
+        })
+      : hasExistingPkgCheck
+        ? staticConfigMergeTask({
+            target: "package.json",
+            references: [CHECK_SH_PATH],
+            snippet: pkgCheckMergeSnippet(),
+            toolLabel: "package.json check script",
+            templateVersion: MERGE_TASK_VERSION,
+            syntax: "package-script",
+            extraTargets: [{ target: "check.sh", references: [RUNNER_PATH], syntax: "shell" }],
+          })
+        : undefined;
+
     return {
       files,
       markerPatches,
-      ...(mergeTarget !== undefined
-        ? {
-            agentTask: staticConfigMergeTask({
-              target: mergeTarget,
-              references: [RUNNER_PATH],
-              snippet: gateMergeSnippet(mergeTarget),
-              toolLabel: "gate script",
-              templateVersion: MERGE_TASK_VERSION,
-              syntax: "shell",
-            }),
-          }
-        : {}),
+      ...(agentTask !== undefined ? { agentTask } : {}),
       jsonPatches:
-        resolution === "adopt"
+        resolution === "adopt" || hasExistingPkgCheck
           ? []
           : [
               {

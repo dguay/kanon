@@ -282,10 +282,17 @@ export interface BrownfieldDetectContext {
   readonly templatesDir: string;
 }
 
+/** One file-level target inside a static-config merge task. */
+export interface StaticConfigMergeTarget {
+  readonly target: string;
+  readonly references: readonly string[];
+  readonly syntax?: MergeReferenceSyntax;
+}
+
 /**
  * Static-config merge task (Merge/wire preset): wire kanon's managed `.kanon/...` preset(s) into a repository's
  * existing config file without replacing it. Reused by every static Component that offers Merge/wire preset; the
- * deterministic validator passes only when `target` references every entry of `references` as a string literal.
+ * deterministic validator passes only when `target` (and any `extraTargets`) references every entry of `references`.
  */
 export interface StaticConfigMergeSpec {
   /** Repo-relative path of the existing config file that must import/extend the preset(s), e.g. `eslint.config.mjs`. */
@@ -296,12 +303,15 @@ export interface StaticConfigMergeSpec {
   readonly snippet: string;
   /**
    * How `target` references the preset: `js` (default; a string literal in JS/TS/JSON(C)), `shell` (a command word in a
-   * POSIX shell script, e.g. `./.kanon/run-gate.sh`), or `yaml` (a scalar value, e.g. a `ruleDirs` entry).
+   * POSIX shell script, e.g. `./.kanon/run-gate.sh`), `yaml` (a scalar value, e.g. a `ruleDirs` entry), or
+   * `package-script` (a command word in `package.json`'s `scripts.check`).
    */
   readonly syntax?: MergeReferenceSyntax;
+  /** Additional config files that must also be wired or kept wired by the same merge task. */
+  readonly extraTargets?: readonly StaticConfigMergeTarget[];
 }
 
-export type MergeReferenceSyntax = "js" | "shell" | "yaml";
+export type MergeReferenceSyntax = "js" | "shell" | "yaml" | "package-script";
 
 /**
  * Hybrid Adoption of existing artifacts (skills or documents). `adopt` stamps the Agent Task completed at the current

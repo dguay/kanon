@@ -4,6 +4,7 @@ import { basename, resolve } from "node:path";
 import { z } from "zod";
 import { hashDocContent } from "./hybrid-adoption.js";
 import { getGitHead } from "./manifest.js";
+import { scriptInvokesCheckGate } from "./static-config-merge.js";
 import {
   SKILL_MIRROR_TARGETS,
   type DetectedPackageJson,
@@ -268,6 +269,7 @@ function detectToolMajors(
 function detectToolConfigs(
   rootDir: string,
   embeddedConfigKeys: ReadonlySet<PackageJsonConfigKey>,
+  packageJson: DetectedPackageJson | undefined,
 ): DetectedToolConfig[] {
   const configs: DetectedToolConfig[] = [];
   for (const candidate of TOOL_CONFIG_FILES) {
@@ -279,6 +281,10 @@ function detectToolConfigs(
     if (embeddedConfigKeys.has(key)) {
       configs.push({ path: `package.json#${key}`, kind, location: "package-json-key" });
     }
+  }
+  const checkScript = packageJson?.scripts["check"];
+  if (checkScript !== undefined && !scriptInvokesCheckGate(checkScript)) {
+    configs.push({ path: "package.json#scripts.check", kind: "check-script", location: "package-json-key" });
   }
   return configs;
 }
@@ -382,7 +388,7 @@ export function inspectRepo(rootDir: string): RepoFacts {
     existingSkillDirs,
     existingSkills: detectExistingSkills(absRoot),
     hybridDocs: detectHybridDocs(absRoot),
-    toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.embeddedConfigKeys ?? new Set()),
+    toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.embeddedConfigKeys ?? new Set(), packageJson),
     toolMajors: detectToolMajors(absRoot, packageJson),
   };
 }
