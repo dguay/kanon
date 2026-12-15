@@ -8,10 +8,10 @@ Inside any project repository you want to set up or update:
 
 ```sh
 cd /path/to/your-project
-npx github:<your-github-user>/kanon
+npx github:dguay/kanon
 ```
 
-That is the only command someone needs to run once `kanon` is pushed to GitHub (works with private repositories too when SSH or `gh` auth is set up).
+That is the only command someone needs to run (works directly from GitHub with zero manual cloning).
 
 ### Optional: install globally once
 
@@ -19,10 +19,10 @@ If you run `kanon` across many repos, install it globally once so you can type `
 
 ```sh
 # Directly from GitHub (no manual clone)
-pnpm add -g github:<your-github-user>/kanon
+pnpm add -g github:dguay/kanon
 
 # Or from a local clone of this repo
-git clone <repo-url> ~/git/kanon
+git clone https://github.com/dguay/kanon.git ~/git/kanon
 cd ~/git/kanon
 pnpm install
 pnpm run build

@@ -2,6 +2,7 @@
   "name": "kanon",
   "version": "0.1.0",
   "description": "Idempotent CLI wizard and agent bridge for installing and upgrading Poteto Pyramid verification loops across repositories.",
+  "repository": "https://github.com/dguay/kanon",
   "type": "module",
   "bin": {
     "kanon": "./dist/cli.js"
