@@ -87,6 +87,8 @@ interface AdoptedMirrorPlan {
   readonly excluded: readonly string[];
   /** Mirror paths of adopted mirror-only skills (their conflicts offer only Promote & link back or Keep in place). */
   readonly origins: ReadonlySet<string>;
+  /** Copy-strategy mirrors of promoted skills that match their canonical tree, so a re-run may refresh them. */
+  readonly ownedCopies: readonly { readonly path: string; readonly treeHash: FileHash }[];
 }
 
 /**
@@ -101,6 +103,7 @@ export function planAdoptedSkillMirrors(input: AdoptedMirrorInput): AdoptedMirro
   const linkBack = new Map<SkillMirrorTarget, string[]>();
   const excluded: string[] = [];
   const origins = new Set<string>();
+  const ownedCopies: { path: string; treeHash: FileHash }[] = [];
   const byMirror = new Map<SkillMirrorTarget, Map<string, ComponentId>>();
 
   for (const [componentId, record] of input.records) {
@@ -128,6 +131,7 @@ export function planAdoptedSkillMirrors(input: AdoptedMirrorInput): AdoptedMirro
     for (const [from, to] of plan.promotions) promotions.set(from, to);
     Object.assign(records, plan.records);
     excluded.push(...plan.excluded);
+    ownedCopies.push(...plan.ownedCopies);
     const linked = [...skillOwners.keys()].filter((name) => {
       const origin = `${mirrorDir}/${name}`;
       return !plan.excluded.includes(origin) && livesInCanonical(name, origin, input);
@@ -135,7 +139,7 @@ export function planAdoptedSkillMirrors(input: AdoptedMirrorInput): AdoptedMirro
     if (linked.length > 0) linkBack.set(mirrorDir, linked.sort((a, b) => a.localeCompare(b)));
   }
 
-  return { operations, promotions, records, linkBack, excluded, origins };
+  return { operations, promotions, records, linkBack, excluded, origins, ownedCopies };
 }
 
 /**

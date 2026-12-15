@@ -669,7 +669,7 @@ export function computePlan(input: PlanInput): ReconciliationPlan {
       strategy: input.skills.mirrorStrategy,
       skillNames,
       excluded: adoptedMirrors.excluded,
-      ownedCopies: [],
+      ownedCopies: adoptedMirrors.ownedCopies,
     });
   }
   const mirrorConflictRecords = { ...(mirrorPlan?.records ?? {}), ...adoptedMirrors.records };

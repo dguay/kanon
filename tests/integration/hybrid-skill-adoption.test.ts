@@ -107,6 +107,8 @@ interface Answers {
   readonly skillPick?: Partial<Record<ComponentId, readonly string[]>>;
   /** Mirror placement answer per mirror path (default: the offered default). */
   readonly mirror?: Readonly<Record<string, string>>;
+  readonly strategy?: "symlink" | "copy";
+  readonly menu?: string;
   readonly text?: (message: string) => string | undefined;
 }
 
@@ -142,6 +144,8 @@ function recorder(answers: Answers = {}): Recorder {
       for (const [id, answer] of Object.entries(answers.brownfield ?? {})) {
         if (id === bf) return answer;
       }
+      if (msg === "What do you want to do?" && answers.menu !== undefined) return answers.menu;
+      if (msg.startsWith("How should those folders stay in sync") && answers.strategy !== undefined) return answers.strategy;
       for (const [path, answer] of Object.entries(answers.mirror ?? {})) {
         if (msg.includes(`(${path})`)) return answer;
       }
@@ -432,6 +436,24 @@ describe("Hybrid skill & domain-model adoption end-to-end", () => {
     expect(await runCli(["--cwd", kept, ...ARGS], { prompts: run2.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
     expect(adoptionPrompts(run2)).toEqual([]);
     expect(snapshot(kept)).toEqual(before);
+  });
+  it("copy strategy: a promoted mirror-only skill's copy stays owned, so later applies neither block nor touch it", async () => {
+    const repo = createRepo({ ".claude/skills/verify-formal/SKILL.md": skillMd("verify-formal") });
+    const answers: Answers = { pick: ["formal-verification"], mirrors: [".cursor/skills"], strategy: "copy" };
+
+    expect(await runCli(["--cwd", repo, "--no-agent", ...ARGS], { prompts: recorder(answers).prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    const mirrorSkill = join(repo, ".claude/skills/verify-formal/SKILL.md");
+    expect(lstatSync(join(repo, ".claude/skills/verify-formal")).isDirectory()).toBe(true);
+    expect(readFileSync(mirrorSkill, "utf8")).toBe(skillMd("verify-formal"));
+    commitAll(repo, "kanon adopt");
+
+    // A later run that applies other changes re-syncs mirrors; the promoted copy must count as kanon-owned, not a conflict.
+    const extend: Answers = { ...answers, pick: ["formal-verification", "debug-skill"], menu: "components" };
+    const run2 = recorder(extend);
+    const args2 = ["--cwd", repo, "--no-agent", ...ARGS];
+    expect(await runCli(args2, { prompts: run2.prompts, spawnAgent: noAgentAllowed() })).toBe(0);
+    expect(run2.selects.filter((p) => p.message.includes("(.claude/skills/verify-formal)"))).toEqual([]);
+    expect(readFileSync(mirrorSkill, "utf8")).toBe(skillMd("verify-formal"));
   });
 });
 
