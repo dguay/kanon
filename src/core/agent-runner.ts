@@ -8,7 +8,7 @@ import {
   type AgentTaskItem,
 } from "./agent-bridge.js";
 import { loadManifest } from "./manifest.js";
-import type { AgentRunnerId, ComponentId, RepoFacts, StaticConfigMergeSpec } from "./types.js";
+import type { AgentRunnerId, ComponentId, MergeReferenceSyntax, RepoFacts, StaticConfigMergeSpec } from "./types.js";
 
 export type ExecutableAgentRunner = Exclude<AgentRunnerId, "manual">;
 
@@ -188,6 +188,14 @@ function retrySection(retryErrors: readonly string[] | undefined): readonly stri
   ];
 }
 
+const MERGE_RULE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = {
+  js: "Import or extend every required preset",
+  shell: "Invoke every required preset script as a command (it must keep running on every gate run)",
+  yaml: "List every required preset path as a value (for example a `ruleDirs` entry)",
+};
+
+const SNIPPET_FENCE_BY_SYNTAX: Readonly<Record<MergeReferenceSyntax, string>> = { js: "js", shell: "sh", yaml: "yaml" };
+
 /** Focused prompt for a static-config merge task: edit one existing config to wire kanon's preset(s) in. */
 function buildMergePrompt(
   facts: RepoFacts,
@@ -209,13 +217,13 @@ function buildMergePrompt(
     "",
     "## Strict Rules",
     `1. Edit ${merge.target} in place. Do not create a second config file, and do not delete or rename ${merge.target}.`,
-    `2. Import or extend every required preset using exactly the specifier(s) ${refs}; kanon validates this deterministically.`,
+    `2. ${MERGE_RULE_BY_SYNTAX[merge.syntax ?? "js"]} using exactly ${refs}; kanon validates this deterministically.`,
     "3. Apply the kanon preset(s) first and keep every existing repo rule, plugin, ignore, and override after them, unchanged.",
     "4. Do not edit the managed .kanon/ preset files; they are owned and upgraded by kanon.",
     "5. Do NOT edit .kanon.json directly; kanon validates your edit and stamps .kanon.json automatically after you finish.",
     "",
     "## Reference Snippet (adapt to the existing config's structure)",
-    "```js",
+    `\`\`\`${SNIPPET_FENCE_BY_SYNTAX[merge.syntax ?? "js"]}`,
     merge.snippet.trimEnd(),
     "```",
     ...retrySection(retryErrors),

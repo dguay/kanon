@@ -19,11 +19,16 @@ const packageJsonSchema = z.object({
   devDependencies: z.record(z.string(), z.string()).optional(),
   scripts: z.record(z.string(), z.string()).optional(),
   eslintConfig: z.unknown().optional(),
+  knip: z.unknown().optional(),
+  jest: z.unknown().optional(),
 });
 
 const versionOnlySchema = z.object({ version: z.string() });
 
-/** Linter config files in the order ESLint/Biome/Oxlint resolve them. */
+/**
+ * Shared brownfield detection table: every pre-existing tool config a static Component could collide with, in each
+ * tool's own resolution order. Component brownfield hooks select rows by `kind`.
+ */
 const TOOL_CONFIG_FILES: readonly { readonly path: string; readonly kind: ToolConfigKind }[] = [
   { path: "eslint.config.mjs", kind: "eslint-flat" },
   { path: "eslint.config.js", kind: "eslint-flat" },
@@ -39,10 +44,54 @@ const TOOL_CONFIG_FILES: readonly { readonly path: string; readonly kind: ToolCo
   { path: "biome.jsonc", kind: "biome" },
   { path: "oxlintrc.json", kind: "oxlint" },
   { path: ".oxlintrc.json", kind: "oxlint" },
+  { path: "tsconfig.json", kind: "tsconfig" },
+  { path: "dependency-cruiser.cjs", kind: "dependency-cruiser" },
+  { path: ".dependency-cruiser.js", kind: "dependency-cruiser" },
+  { path: ".dependency-cruiser.cjs", kind: "dependency-cruiser" },
+  { path: ".dependency-cruiser.mjs", kind: "dependency-cruiser" },
+  { path: ".dependency-cruiser.json", kind: "dependency-cruiser-json" },
+  { path: "knip.json", kind: "knip-json" },
+  { path: "knip.jsonc", kind: "knip-json" },
+  { path: "knip.config.ts", kind: "knip" },
+  { path: "knip.config.js", kind: "knip" },
+  { path: "knip.config.mjs", kind: "knip" },
+  { path: "knip.config.cjs", kind: "knip" },
+  { path: "check.sh", kind: "check-script" },
+  { path: "vitest.config.ts", kind: "vitest" },
+  { path: "vitest.config.mts", kind: "vitest" },
+  { path: "vitest.config.js", kind: "vitest" },
+  { path: "vitest.config.mjs", kind: "vitest" },
+  { path: "jest.config.ts", kind: "jest" },
+  { path: "jest.config.js", kind: "jest" },
+  { path: "jest.config.cjs", kind: "jest" },
+  { path: "jest.config.mjs", kind: "jest" },
+  { path: "jest.config.json", kind: "jest" },
+  { path: "sgconfig.yml", kind: "ast-grep" },
+  { path: "sgconfig.yaml", kind: "ast-grep" },
 ];
 
+/** Tool configs embedded in package.json under a top-level key. */
+const PACKAGE_JSON_CONFIG_KEYS = [
+  { key: "eslintConfig", kind: "eslint-legacy" },
+  { key: "knip", kind: "knip-json" },
+  { key: "jest", kind: "jest" },
+] as const satisfies readonly { readonly key: string; readonly kind: ToolConfigKind }[];
+
+type PackageJsonConfigKey = (typeof PACKAGE_JSON_CONFIG_KEYS)[number]["key"];
+
 /** Tool packages whose installed semver major is reported in RepoFacts.toolMajors. */
-const PROBED_TOOL_PACKAGES = ["eslint", "@eslint/js", "@biomejs/biome", "oxlint"] as const;
+const PROBED_TOOL_PACKAGES = [
+  "eslint",
+  "@eslint/js",
+  "@biomejs/biome",
+  "oxlint",
+  "typescript",
+  "dependency-cruiser",
+  "knip",
+  "vitest",
+  "jest",
+  "@ast-grep/cli",
+] as const;
 
 const PROBED_FILES = [
   "package.json",
@@ -77,7 +126,7 @@ const SKILL_DIRS = [".agents/skills", ...SKILL_MIRROR_TARGETS] as const;
 
 interface ReadPackageJsonResult {
   readonly packageJson: DetectedPackageJson;
-  readonly hasEslintConfig: boolean;
+  readonly embeddedConfigKeys: ReadonlySet<PackageJsonConfigKey>;
 }
 
 function readPackageJson(rootDir: string): ReadPackageJsonResult | undefined {
@@ -98,7 +147,7 @@ function readPackageJson(rootDir: string): ReadPackageJsonResult | undefined {
         devDependencies: parsed.data.devDependencies ?? {},
         scripts: parsed.data.scripts ?? {},
       },
-      hasEslintConfig: parsed.data.eslintConfig !== undefined,
+      embeddedConfigKeys: new Set(PACKAGE_JSON_CONFIG_KEYS.map((c) => c.key).filter((key) => parsed.data[key] !== undefined)),
     };
   } catch {
     return undefined;
@@ -151,15 +200,20 @@ function detectToolMajors(
   return majors;
 }
 
-function detectToolConfigs(rootDir: string, hasPackageEslintConfig: boolean): DetectedToolConfig[] {
+function detectToolConfigs(
+  rootDir: string,
+  embeddedConfigKeys: ReadonlySet<PackageJsonConfigKey>,
+): DetectedToolConfig[] {
   const configs: DetectedToolConfig[] = [];
   for (const candidate of TOOL_CONFIG_FILES) {
     if (existsSync(resolve(rootDir, candidate.path))) {
       configs.push({ path: candidate.path, kind: candidate.kind, location: "file" });
     }
   }
-  if (hasPackageEslintConfig) {
-    configs.push({ path: "package.json#eslintConfig", kind: "eslint-legacy", location: "package-json-key" });
+  for (const { key, kind } of PACKAGE_JSON_CONFIG_KEYS) {
+    if (embeddedConfigKeys.has(key)) {
+      configs.push({ path: `package.json#${key}`, kind, location: "package-json-key" });
+    }
   }
   return configs;
 }
@@ -261,7 +315,7 @@ export function inspectRepo(rootDir: string): RepoFacts {
     frameworks,
     existingFiles,
     existingSkillDirs,
-    toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.hasEslintConfig === true),
+    toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.embeddedConfigKeys ?? new Set()),
     toolMajors: detectToolMajors(absRoot, packageJson),
   };
 }

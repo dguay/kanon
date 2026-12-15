@@ -20,6 +20,7 @@ Idempotent CLI wizard and agent bridge for installing and upgrading Poteto Pyram
 | Upgrading managed presets preserves repo overrides and never silently clobbers local edits | `tests/integration/upgrade-old-repo.test.ts` |
 | Skill templates contain zero hardcoded `.cursor/skills` paths | `tests/templates.test.ts` |
 | Skill mirroring never removes a pre-existing mirror directory without an explicit resolution | `tests/mirror-conflicts.test.ts`, `tests/integration/skill-mirror-conflicts.test.ts` |
+| Every static Component with a pre-existing config (`tsconfig.json`, dependency-cruiser, knip, `check.sh`, Vitest/Jest, `sgconfig.y(a)ml`) offers Adopt as-is / Merge/wire preset / Backup & replace; Adopt writes no `.kanon/*` presets, packages, or scripts; re-runs are zero-mutation | `tests/brownfield-static-components.test.ts`, `tests/integration/brownfield-static-components.test.ts` |
 | Static-config merge tasks complete only once the existing config references the expected `.kanon/...` preset; Merge/wire never edits that config during install | `src/core/static-config-merge.ts` (validator in `completeAgentTask`), `tests/static-config-merge.test.ts`, `tests/integration/static-config-merge.test.ts` |
 
 ## Irreducible Judgment Rules

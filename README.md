@@ -86,13 +86,25 @@ git diff src/templates/            # Audit changes before committing
 
 ## Existing repositories (brownfield)
 
-On first install, `kanon` checks for an equivalent the repo already has. For `lint-rules`, that means `eslint.config.{mjs,js,ts,cjs}`, `.eslintrc*`, `package.json` `eslintConfig`, `biome.json(c)`, or `(.)oxlintrc.json`. You then pick how to handle it:
+On first install, `kanon` checks each static Component for an equivalent the repo already has:
 
-- **Adopt as-is** (default for Biome, Oxlint, legacy eslintrc): records the config in `.kanon.json`. Nothing else is written: no `.kanon` presets, no extra packages, no `lint` script.
-- **Merge/wire preset** (default for flat ESLint configs): writes the `.kanon` presets, leaves your config untouched during install, and queues a config merge task in `.kanon.json` (shown as `MERGE` in the plan). With an agent CLI configured, kanon has the agent import the preset (for example `./.kanon/eslint.base.mjs`) into your existing config. It checks that the config references the preset, retries within `--max-retries`, and only then marks the task complete. In `manual` / `--no-agent` mode the task stays pending for `/kanon-bootstrap`, and the summary prints the exact snippet to paste yourself. Once your config references the preset, the next `kanon` run marks the task completed without prompting.
-- **Backup & replace**: moves the existing config to `<file>.kanon.bak` (not gitignored), scaffolds kanon's `eslint.config.mjs`, and reminds you to review and remove the backups.
+| Component | Detected configs | Merge/wire preset wires | Default |
+| --- | --- | --- | --- |
+| `lint-rules` | `eslint.config.{mjs,js,ts,cjs}`, `.eslintrc*`, `package.json` `eslintConfig`, `biome.json(c)`, `(.)oxlintrc.json` | `import ... from "./.kanon/eslint.base.mjs"` | Merge for flat ESLint, Adopt otherwise |
+| `strict-types` | `tsconfig.json` | `"extends": ["./.kanon/tsconfig.base.json", ...]` | Merge |
+| `import-boundaries` | `dependency-cruiser.cjs`, `.dependency-cruiser.{js,cjs,mjs,json}` | `require("./.kanon/boundaries.base.cjs")` | Merge for JS configs, Adopt for JSON |
+| `dead-code` | `knip.json(c)`, `knip.config.{ts,js,mjs,cjs}`, `package.json` `knip` | `import ... from "./.kanon/knip.base.json"` | Merge for `knip.config.*`, Adopt for JSON |
+| `check-gate` | `check.sh` | a `./.kanon/run-gate.sh` line | Merge |
+| `test-harness` | `vitest.config.{ts,mts,js,mjs}`, `jest.config.{ts,js,cjs,mjs,json}`, `package.json` `jest` | `mergeConfig(kanonVitestConfig, ...)` from `./.kanon/vitest.base.mjs` | Merge for Vitest, Adopt for Jest |
+| `codemods` | `sgconfig.yml`, `sgconfig.yaml` | `.kanon/codemods` under `ruleDirs` | Merge |
 
-If the repo pins an older ESLint major than kanon's preset, choosing Merge/wire or Backup & replace asks you to either upgrade that major explicitly or fall back to Adopt as-is. Plans and `--dry-run` list these decisions as `ADOPT` / `REPLACE`. Re-runs keep the recorded decision without prompting again. To change it, use "Add or change components".
+You then pick how to handle it:
+
+- **Adopt as-is** (default for incompatible tools or formats such as Biome, Oxlint, legacy eslintrc, Jest, and JSON dependency-cruiser/knip configs): records the config in `.kanon.json`. Nothing else is written: no `.kanon` presets, no extra packages, no scripts (so a Jest repo never gets `"test": "vitest run"`).
+- **Merge/wire preset** (default for compatible configs, see the table): writes the `.kanon` presets, leaves your config untouched during install, and queues a config merge task in `.kanon.json` (shown as `MERGE` in the plan). With an agent CLI configured, kanon has the agent import the preset (for example `./.kanon/eslint.base.mjs`) into your existing config. It checks that the config references the preset, retries within `--max-retries`, and only then marks the task complete. In `manual` / `--no-agent` mode the task stays pending for `/kanon-bootstrap`, and the summary prints the exact snippet to paste yourself. Once your config references the preset, the next `kanon` run marks the task completed without prompting.
+- **Backup & replace**: moves the existing config (or alternate filename, such as `.dependency-cruiser.json` or `jest.config.ts`) to `<file>.kanon.bak` (not gitignored), scaffolds kanon's own config (`eslint.config.mjs`, `tsconfig.json`, `dependency-cruiser.cjs`, `knip.json`, `check.sh`, `vitest.config.ts`, `sgconfig.yml`), and reminds you to review and remove the backups. Configs embedded in `package.json` cannot be moved aside, so this option is not offered for them.
+
+If the repo pins an older major of ESLint, TypeScript, dependency-cruiser, knip, or Vitest than kanon's preset, choosing Merge/wire or Backup & replace asks you to either upgrade that major explicitly or fall back to Adopt as-is. Plans and `--dry-run` list these decisions as `ADOPT` / `REPLACE`. Re-runs keep the recorded decision without prompting again. To change it, use "Add or change components".
 
 ### Skill mirror conflicts
 

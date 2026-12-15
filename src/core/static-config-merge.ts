@@ -1,4 +1,4 @@
-import type { AgentTaskSpec, StaticConfigMergeSpec } from "./types.js";
+import type { AgentTaskSpec, MergeReferenceSyntax, StaticConfigMergeSpec } from "./types.js";
 
 /**
  * Static-config merge tasks ride the Hybrid Agent Task bridge (ADR 0001): they are queued in `.kanon.json`, picked up by
@@ -10,7 +10,7 @@ const STATIC_CONFIG_MERGE_SKILL = "kanon-bootstrap";
 interface StaticConfigMergeTaskInput {
   /** Repo-relative path of the existing config the user keeps (e.g. `eslint.config.mjs`). */
   readonly target: string;
-  /** Exact module specifiers the target must import or extend (e.g. `./.kanon/eslint.base.mjs`). */
+  /** Exact module specifiers / paths the target must reference (e.g. `./.kanon/eslint.base.mjs`). */
   readonly references: readonly string[];
   /** Exact copy-paste snippet that wires the preset(s) into `target`. */
   readonly snippet: string;
@@ -18,6 +18,25 @@ interface StaticConfigMergeTaskInput {
   readonly toolLabel: string;
   /** Bump when the wiring contract changes so completed tasks are re-queued. */
   readonly templateVersion: number;
+  /** How `target` references the preset; defaults to `js` (string literals). */
+  readonly syntax?: MergeReferenceSyntax;
+}
+
+/** Verbs used in proof standards and validation errors for each reference syntax. */
+function referenceVerb(syntax: MergeReferenceSyntax | undefined): { readonly does: string; readonly doesNot: string } {
+  switch (syntax) {
+    case "shell":
+      return { does: "runs", doesNot: "does not run" };
+    case "yaml":
+      return { does: "lists", doesNot: "does not list" };
+    case "js":
+    case undefined:
+      return { does: "imports or extends", doesNot: "does not import or extend" };
+    default: {
+      const _exhaustive: never = syntax;
+      return _exhaustive;
+    }
+  }
 }
 
 /** Builds the Blueprint `agentTask` for a Merge/wire preset resolution. Reusable by every static Component. */
@@ -31,12 +50,13 @@ export function staticConfigMergeTask(input: StaticConfigMergeTaskInput): AgentT
     defaultCoveredPaths: [input.target],
     summary: `Wire ${refs} into the existing ${input.toolLabel} ${input.target} while preserving every existing repo rule`,
     proofStandard:
-      `${input.target} imports or extends ${refs} (kanon presets first, then every pre-existing repo rule, plugin, ` +
-      "ignore, and override unchanged) and the tool still loads the config",
+      `${input.target} ${referenceVerb(input.syntax).does} ${refs} (kanon presets first, then every pre-existing repo rule, ` +
+      "plugin, ignore, and override unchanged) and the tool still loads the config",
     merge: {
       target: input.target,
       references: input.references,
       snippet: input.snippet,
+      ...(input.syntax !== undefined && input.syntax !== "js" ? { syntax: input.syntax } : {}),
     },
   };
 }
@@ -75,7 +95,79 @@ function collectStringLiterals(source: string): ReadonlySet<string> {
   return literals;
 }
 
-/** References from `merge.references` that `content` (the target config) does not yet import or extend. */
+/**
+ * Splits a shell script or YAML document into unquoted words, dropping `#` comments (a `#` that starts a word), so a
+ * commented-out line never counts as wiring. `separators` are word boundaries besides whitespace.
+ */
+function collectWords(source: string, separators: string): readonly string[] {
+  const words: string[] = [];
+  for (const line of source.split("\n")) {
+    let word = "";
+    let quote: string | undefined;
+    let inWord = false;
+    for (const ch of line) {
+      if (quote !== undefined) {
+        if (ch === quote) {
+          quote = undefined;
+        } else {
+          word += ch;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        inWord = true;
+        continue;
+      }
+      if (ch === "#" && !inWord) {
+        break;
+      }
+      if (/\s/.test(ch) || separators.includes(ch)) {
+        if (word.length > 0) words.push(word);
+        word = "";
+        inWord = false;
+        continue;
+      }
+      word += ch;
+      inWord = true;
+    }
+    if (word.length > 0) words.push(word);
+  }
+  return words;
+}
+
+/** `./.kanon/x/` and `.kanon/x` name the same repo-relative path. */
+function normalizePathWord(word: string): string {
+  return word.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
+}
+
+function referencesIn(content: string, syntax: MergeReferenceSyntax | undefined): (ref: string) => boolean {
+  switch (syntax) {
+    case "shell": {
+      // A command word such as `./.kanon/run-gate.sh`, `sh .kanon/run-gate.sh`, or `"$ROOT/.kanon/run-gate.sh"`.
+      const words = collectWords(content, ";&|()`").map(normalizePathWord);
+      return (ref) => {
+        const wanted = normalizePathWord(ref);
+        return words.some((word) => word === wanted || word.endsWith(`/${wanted}`));
+      };
+    }
+    case "yaml": {
+      const words = new Set(collectWords(content, ",[]{}").map(normalizePathWord));
+      return (ref) => words.has(normalizePathWord(ref));
+    }
+    case "js":
+    case undefined: {
+      const literals = collectStringLiterals(content);
+      return (ref) => literals.has(ref);
+    }
+    default: {
+      const _exhaustive: never = syntax;
+      return _exhaustive;
+    }
+  }
+}
+
+/** References from `merge.references` that `content` (the target config) does not yet reference. */
 export function missingMergeReferences(
   content: string | undefined,
   merge: StaticConfigMergeSpec,
@@ -83,8 +175,8 @@ export function missingMergeReferences(
   if (content === undefined) {
     return merge.references;
   }
-  const literals = collectStringLiterals(content);
-  return merge.references.filter((ref) => !literals.has(ref));
+  const has = referencesIn(content, merge.syntax);
+  return merge.references.filter((ref) => !has(ref));
 }
 
 /** Deterministic validator for a static-config merge task; `content` is the target config (undefined when missing). */
@@ -95,8 +187,9 @@ export function validateStaticConfigMerge(
   if (content === undefined) {
     return { ok: false, errors: [`Existing config is missing: ${merge.target} (it must be kept, not deleted)`] };
   }
+  const { doesNot } = referenceVerb(merge.syntax);
   const errors = missingMergeReferences(content, merge).map(
-    (ref) => `${merge.target} does not import or extend the kanon preset "${ref}"`,
+    (ref) => `${merge.target} ${doesNot} the kanon preset "${ref}"`,
   );
   return { ok: errors.length === 0, errors };
 }
