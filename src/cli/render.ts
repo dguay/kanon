@@ -179,8 +179,9 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     lines.push("");
     lines.push(`${pc.bold("Repo-specific skills")} ${pc.dim(`(${runnerLabel})`)}:`);
     for (const op of queueOps) {
+      const tag = op.task.adoption?.resolution === "audit" ? "UPGRADE " : "GENERATE";
       lines.push(
-        `  ${pc.magenta("GENERATE")} ${op.task.expectedPaths.join(", ")} ${pc.dim(`(${op.componentId} via /${op.skill})`)}`,
+        `  ${pc.magenta(tag)} ${op.task.expectedPaths.join(", ")} ${pc.dim(`(${op.componentId} via /${op.skill})`)}`,
       );
     }
     for (const op of staleOps) {
@@ -215,14 +216,20 @@ function formatMirrorConflictOp(op: MirrorConflictOp): string {
   }
 }
 
+const ADOPT_REASON_TEXT: Readonly<Record<Extract<PlannedOp, { kind: "adopt" }>["reason"], string>> = {
+  selected: "kept as-is; no kanon presets, packages, stubs, or regeneration",
+  "major-mismatch": "kept as-is; older major than kanon preset, no presets or packages installed",
+  "mirror-kept-local": "kept local; not linked",
+  audit: "kept; queued for an in-place upgrade via maintain-*",
+  "kept-alongside": "left untouched; a new kanon skill is created alongside",
+};
+
 function formatBrownfieldOp(op: Extract<PlannedOp, { kind: "adopt" | "replace" }>): string {
   switch (op.kind) {
     case "adopt": {
-      const why =
-        op.reason === "major-mismatch"
-          ? "kept as-is; older major than kanon preset, no presets or packages installed"
-          : "kept as-is; no kanon presets or packages installed";
-      return `  ${pc.magenta("ADOPT   ")} ${op.path} ${pc.dim(`(${op.componentId}, ${op.tool}: ${why})`)}`;
+      const why = ADOPT_REASON_TEXT[op.reason];
+      const tag = op.reason === "audit" ? "AUDIT   " : op.reason === "kept-alongside" ? "KEEP    " : "ADOPT   ";
+      return `  ${pc.magenta(tag)} ${op.path} ${pc.dim(`(${op.componentId}, ${op.tool}: ${why})`)}`;
     }
     case "replace":
       return `  ${pc.yellow("REPLACE ")} ${op.path} -> ${op.backupPath} ${pc.dim(`(${op.componentId}, ${op.tool}: moved aside, kanon config scaffolded)`)}`;
@@ -302,7 +309,17 @@ export function formatStatus(
         badge = pc.green(`in sync (${installed.agentTask.syncCommit.slice(0, 7)})`);
       }
 
-      lines.push(`  ${pc.green("[+]")} ${def.id} ${pc.dim(`v${installed.version}`)}  ${badge}`);
+      const bound = installed.brownfield?.skills ?? [];
+      const adoption = installed.agentTask?.adoption;
+      const boundNote =
+        bound.length > 0
+          ? pc.dim(
+              ` [${installed.brownfield?.resolution === "separate" ? "kept alongside" : installed.brownfield?.resolution === "audit" ? "audited" : "adopted"}: ${bound.map((skill) => `${skill.name} (${skill.path})`).join(", ")}]`,
+            )
+          : adoption !== undefined
+            ? pc.dim(` [${adoption.resolution === "audit" ? "audited" : "adopted"}: ${adoption.names.join(", ")}]`)
+            : "";
+      lines.push(`  ${pc.green("[+]")} ${def.id} ${pc.dim(`v${installed.version}`)}  ${badge}${boundNote}`);
     }
   }
 

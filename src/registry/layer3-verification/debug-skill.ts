@@ -1,11 +1,16 @@
 import { z } from "zod";
 import type { ComponentDefinition } from "../../core/types.js";
+import { adoptionTask, boundSkills, detectExistingSkills, isDebugSkill } from "../brownfield-hybrid.js";
 
 const optionsSchema = z.object({
   appName: z.string().min(1),
 });
 
 type DebugSkillOptions = z.infer<typeof optionsSchema>;
+
+/** Debug skill structure (see create-debug-skill) an audited skill must reach before its task completes. */
+const DEBUG_SECTIONS = ["Triage", "Logs", "State", "Reproduce"] as const;
+const MAINTAIN_SKILL = "maintain-debug-skill";
 
 export const debugSkillComponent: ComponentDefinition<DebugSkillOptions> = {
   id: "debug-skill",
@@ -16,12 +21,35 @@ export const debugSkillComponent: ComponentDefinition<DebugSkillOptions> = {
   defaultSelected: true,
   templateVersion: 1,
   optionsSchema,
+  detectBrownfield(ctx) {
+    return detectExistingSkills(ctx.facts, "debug-skill", isDebugSkill, MAINTAIN_SKILL);
+  },
   defaultOptions(facts) {
     return {
       appName: facts.packageName,
     };
   },
   planArtifacts(ctx) {
+    const bound = boundSkills(ctx.brownfield);
+    if (bound !== undefined && ctx.brownfield !== undefined) {
+      const names = bound.map((skill) => skill.name);
+      return {
+        files: [],
+        skillNames: names,
+        agentTask: adoptionTask({
+          resolution: ctx.brownfield.resolution === "audit" ? "audit" : "adopt",
+          names,
+          paths: bound.map((skill) => `${skill.path}/SKILL.md`),
+          requiredSections: DEBUG_SECTIONS,
+          maintainSkill: MAINTAIN_SKILL,
+          label: "debug skill(s)",
+          templateVersion: 1,
+          defaultCoveredPaths: ["src/**"],
+          proofStandard: `Execute at least one diagnostic command or helper script from each of ${names.join(", ")} and verify useful output.`,
+        }),
+      };
+    }
+
     const skillName = `debug-${ctx.options.appName}`;
     const skillRoot = `${ctx.skills.canonicalDir}/${skillName}`;
     const skillPath = `${skillRoot}/SKILL.md`;
@@ -52,7 +80,7 @@ Run \`/kanon-bootstrap\` (or \`/create-debug-skill\`) to replace this stub with 
       skillNames: [skillName],
       agentTask: {
         generatorSkill: "create-debug-skill",
-        maintainSkill: "maintain-debug-skill",
+        maintainSkill: MAINTAIN_SKILL,
         templateVersion: 1,
         expectedPaths: [skillPath],
         defaultCoveredPaths: ["src/**"],

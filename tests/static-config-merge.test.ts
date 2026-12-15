@@ -42,6 +42,8 @@ function makeFacts(configPaths: readonly string[], overrides: Partial<RepoFacts>
     frameworks: ["node"],
     existingFiles: new Set(["package.json", ...configPaths]),
     existingSkillDirs: [],
+    existingSkills: [],
+    hybridDocs: {},
     toolConfigs: configPaths.map((path) => ({ path, kind: "eslint-flat", location: "file" })),
     toolMajors: {},
     ...overrides,

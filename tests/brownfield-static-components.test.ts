@@ -55,6 +55,8 @@ function makeFacts(toolConfigs: readonly DetectedToolConfig[], overrides: Partia
     frameworks: ["node"],
     existingFiles: new Set(["package.json"]),
     existingSkillDirs: [],
+    existingSkills: [],
+    hybridDocs: {},
     toolConfigs,
     toolMajors: {},
     ...overrides,

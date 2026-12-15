@@ -52,6 +52,8 @@ function makeFacts(overrides: Partial<RepoFacts> = {}): RepoFacts {
     frameworks: ["node"],
     existingFiles: new Set(["package.json"]),
     existingSkillDirs: [],
+    existingSkills: [],
+    hybridDocs: {},
     toolConfigs: [],
     toolMajors: {},
     ...overrides,

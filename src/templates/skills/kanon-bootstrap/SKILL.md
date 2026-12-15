@@ -24,6 +24,7 @@ Execute the non-deterministic repository tailoring queued by the `kanon` CLI. Ne
    - Read the referenced skill at `item.skillPath` (under `{{skillsDir}}/`).
    - Follow that skill strictly against this repository: inspect real source code, scripts, and runtime behavior rather than inventing placeholders.
    - Satisfy `item.proofStandard` by actually running and proving the generated skill, model, or spec end-to-end.
+   - When `item.adoption` is present, the artifacts predate kanon: keep the names in `item.adoption.names` verbatim, edit in place, and preserve every existing instruction. For `"resolution": "audit"`, add each heading in `item.adoption.requiredSections` and every missing `expectedPaths` file; kanon refuses completion until they exist.
 
 4. **Stamp completion deterministically.** After each task is proven and its `expectedPaths` exist on disk, run the exact completion command emitted in `item.completeCommand`, replacing `--covered` globs with the concrete paths your verification actually guards:
    ```sh

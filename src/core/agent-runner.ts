@@ -7,6 +7,7 @@ import {
   validateMergeTarget,
   type AgentTaskItem,
 } from "./agent-bridge.js";
+import { validateAdoptionAudit } from "./hybrid-adoption.js";
 import { loadManifest } from "./manifest.js";
 import type { AgentRunnerId, ComponentId, MergeReferenceSyntax, RepoFacts, StaticConfigMergeSpec } from "./types.js";
 
@@ -249,12 +250,36 @@ export function buildTaskPrompt(
     .map(([k, v]) => `  - ${k}: ${v}`)
     .join("\n");
 
+  const adoption = task.adoption;
+  const mode =
+    task.kind === "stale"
+      ? `maintenance sync (${task.commitsBehind ?? 0} commits behind ${task.syncCommit ?? "unknown"})`
+      : adoption?.resolution === "audit"
+        ? "audit & upgrade existing artifact(s) in place"
+        : "initial generation";
+  const adoptionLines: string[] =
+    adoption === undefined
+      ? []
+      : [
+          `- Existing artifact(s) bound to this Component, names preserved verbatim (never rename them): ${adoption.names.join(", ")}`,
+          ...(adoption.resolution === "audit" && (adoption.requiredSections ?? []).length > 0
+            ? [`- Every SKILL.md must keep its existing content and gain these section headings: ${(adoption.requiredSections ?? []).join(", ")}`]
+            : []),
+        ];
+  const adoptionRules: string[] =
+    adoption === undefined
+      ? []
+      : [
+          "6. These artifacts already existed before kanon: edit them in place, preserve every existing instruction, command, and piece of domain knowledge, and never replace them with a fresh template.",
+        ];
+
   const sections: string[] = [
     `You are executing an automated kanon Hybrid setup task for repository "${facts.packageName}".`,
     "",
     "## Task Specification",
     `- Component: ${task.componentId}`,
-    `- Mode: ${task.kind === "stale" ? `maintenance sync (${task.commitsBehind ?? 0} commits behind ${task.syncCommit ?? "unknown"})` : "initial generation"}`,
+    `- Mode: ${mode}`,
+    ...adoptionLines,
     `- Goal: ${task.summary}`,
     `- Proof standard: ${task.proofStandard}`,
     `- Target files you must author or update: ${task.expectedPaths.join(", ")}`,
@@ -271,6 +296,7 @@ export function buildTaskPrompt(
     "3. Every SKILL.md file you write must start with valid YAML frontmatter containing name and description.",
     "4. Prove your artifact works end-to-end per the proof standard before exiting.",
     "5. Do NOT edit .kanon.json directly; kanon validates your outputs and stamps .kanon.json automatically after you finish.",
+    ...adoptionRules,
     "",
     `## Methodology (${task.skill})`,
     skillText,
@@ -323,6 +349,11 @@ export function validateTaskArtifacts(
         }
       }
     }
+  }
+
+  if (task.adoption !== undefined) {
+    const audit = validateAdoptionAudit(rootDir, task.expectedPaths, task.adoption);
+    errors.push(...audit.errors.filter((error) => !error.startsWith("Expected file is missing")));
   }
 
   return {

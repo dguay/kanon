@@ -1,10 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { validateAdoptionAudit } from "./hybrid-adoption.js";
 import { countCommitsSince, getGitHead, loadManifest, saveManifest } from "./manifest.js";
 import { validateStaticConfigMerge } from "./static-config-merge.js";
 import {
   COMPONENT_IDS,
   type ComponentId,
+  type HybridAdoptionSpec,
   type KanonManifest,
   type StaticConfigMergeSpec,
 } from "./types.js";
@@ -15,6 +17,8 @@ export interface AgentTaskItem {
   /** `hybrid`: author a repo-specific artifact; `static-config-merge`: wire a `.kanon/...` preset into an existing config. */
   readonly type: "hybrid" | "static-config-merge";
   readonly merge?: StaticConfigMergeSpec;
+  /** Existing Hybrid artifacts bound to the Component (Adopt as-is or Audit & upgrade), names verbatim. */
+  readonly adoption?: HybridAdoptionSpec;
   readonly skill: string;
   readonly skillPath: string;
   readonly summary: string;
@@ -52,8 +56,10 @@ export function buildAgentPlan(rootDir: string, manifest: KanonManifest): AgentP
         ? `kanon agent-plan --complete ${id} ${coveredFlags}`
         : `kanon agent-plan --complete ${id}`;
 
-    const typing: Pick<AgentTaskItem, "type" | "merge"> =
-      task.merge !== undefined ? { type: "static-config-merge", merge: task.merge } : { type: "hybrid" };
+    const typing: Pick<AgentTaskItem, "type" | "merge" | "adoption"> =
+      task.merge !== undefined
+        ? { type: "static-config-merge", merge: task.merge }
+        : { type: "hybrid", ...(task.adoption !== undefined ? { adoption: task.adoption } : {}) };
 
     if (task.status === "pending") {
       pending.push({
@@ -149,6 +155,13 @@ export function completeAgentTask(options: CompleteAgentTaskOptions): CompleteAg
     const validation = validateStaticConfigMerge(readMergeTarget(options.rootDir, task.merge), task.merge);
     if (!validation.ok) {
       throw new Error(`Cannot complete "${options.componentId}": ${validation.errors.join("; ")}`);
+    }
+  }
+
+  if (task.adoption !== undefined && options.skipPathCheck !== true) {
+    const audit = validateAdoptionAudit(options.rootDir, task.expectedPaths, task.adoption);
+    if (!audit.ok) {
+      throw new Error(`Cannot complete "${options.componentId}": ${audit.errors.join("; ")}`);
     }
   }
 
