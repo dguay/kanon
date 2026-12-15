@@ -29,6 +29,8 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
     pc.cyan(`${c.upgrade} upgrade`),
     pc.blue(`${c.patch} patch`),
     ...(c.conflict > 0 ? [pc.red(`${c.conflict} conflict`)] : []),
+    ...(c.adopt > 0 ? [pc.magenta(`${c.adopt} adopt`)] : []),
+    ...(c.replace > 0 ? [pc.yellow(`${c.replace} replace`)] : []),
     ...(c.localDrift > 0 ? [pc.yellow(`${c.localDrift} local drift`)] : []),
     pc.dim(`${c.noop} up-to-date`),
   ];
@@ -47,6 +49,11 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
       op.kind === "local-drift",
   );
 
+  const brownfieldOps = plan.operations.filter(
+    (op): op is Extract<PlannedOp, { kind: "adopt" | "replace" }> =>
+      op.kind === "adopt" || op.kind === "replace",
+  );
+
   const pkgOps = plan.operations.filter(
     (op): op is Extract<PlannedOp, { kind: "install-packages" }> => op.kind === "install-packages",
   );
@@ -61,6 +68,7 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
   );
 
   const hasAnyWork =
+    brownfieldOps.length > 0 ||
     fileOps.length > 0 ||
     pkgOps.length > 0 ||
     mirrorOps.length > 0 ||
@@ -70,6 +78,18 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
   if (!hasAnyWork) {
     lines.push(pc.green("Everything is already up to date. Nothing will be written."));
     return lines.join("\n");
+  }
+
+  // 0. Existing repository configs kanon adopts or moves aside (brownfield)
+  if (brownfieldOps.length > 0) {
+    lines.push("");
+    lines.push(pc.bold("Existing configs (path):"));
+    for (const op of brownfieldOps) {
+      lines.push(formatBrownfieldOp(op));
+    }
+    if (fileOps.length === 0) {
+      lines.push(`  ${pc.blue("MANIFEST")} ${MANIFEST_FILENAME} ${pc.dim("(records adoption state)")}`);
+    }
   }
 
   // 1. Files and exact destination paths
@@ -134,6 +154,24 @@ export function formatPlan(plan: ReconciliationPlan, opts: FormatPlanOptions = {
   }
 
   return lines.join("\n");
+}
+
+function formatBrownfieldOp(op: Extract<PlannedOp, { kind: "adopt" | "replace" }>): string {
+  switch (op.kind) {
+    case "adopt": {
+      const why =
+        op.reason === "major-mismatch"
+          ? "kept as-is; older major than kanon preset, no presets or packages installed"
+          : "kept as-is; no kanon presets or packages installed";
+      return `  ${pc.magenta("ADOPT   ")} ${op.path} ${pc.dim(`(${op.componentId}, ${op.tool}: ${why})`)}`;
+    }
+    case "replace":
+      return `  ${pc.yellow("REPLACE ")} ${op.path} -> ${op.backupPath} ${pc.dim(`(${op.componentId}, ${op.tool}: moved aside, kanon config scaffolded)`)}`;
+    default: {
+      const _exhaustive: never = op;
+      return _exhaustive;
+    }
+  }
 }
 
 function formatFileOp(

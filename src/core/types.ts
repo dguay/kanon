@@ -70,6 +70,19 @@ export interface DetectedPackageJson {
   readonly scripts: Readonly<Record<string, string>>;
 }
 
+/**
+ * Kinds of pre-existing tool configuration the inspector recognizes. Later Components extend this union
+ * with their own tools (tsconfig, knip, dependency-cruiser, ...).
+ */
+export type ToolConfigKind = "eslint-flat" | "eslint-legacy" | "biome" | "oxlint";
+
+export interface DetectedToolConfig {
+  /** Repo-relative file path, or `package.json#<key>` for configs embedded in package.json. */
+  readonly path: string;
+  readonly kind: ToolConfigKind;
+  readonly location: "file" | "package-json-key";
+}
+
 export interface RepoFacts {
   readonly rootDir: string;
   readonly isGitRepo: boolean;
@@ -82,6 +95,9 @@ export interface RepoFacts {
   readonly frameworks: readonly ("react" | "node" | "next" | "vite")[];
   readonly existingFiles: ReadonlySet<string>;
   readonly existingSkillDirs: readonly string[];
+  readonly toolConfigs: readonly DetectedToolConfig[];
+  /** Installed semver major per probed tool package (node_modules first, then the declared range). */
+  readonly toolMajors: Readonly<Record<string, number>>;
 }
 
 export interface SkillsConfig {
@@ -125,6 +141,55 @@ export interface PackageSpec {
   readonly name: string;
   readonly version: string;
   readonly dev: boolean;
+  /** Install even when the repo already declares the package (explicit major upgrade). */
+  readonly forceInstall?: boolean;
+}
+
+/**
+ * Brownfield contract: how a Component treats a pre-existing repository equivalent of what it would install.
+ * - adopt: keep the existing artifact as-is and install nothing that would duplicate or orphan it.
+ * - merge: install kanon presets alongside the existing artifact so it can be wired in.
+ * - replace: move the existing artifact to `<path>.kanon.bak` and scaffold kanon's own version.
+ */
+export type BrownfieldResolution = "adopt" | "merge" | "replace";
+
+export interface MajorVersionMismatch {
+  readonly packageName: string;
+  readonly installedMajor: number;
+  readonly presetMajor: number;
+}
+
+export interface BrownfieldDetection {
+  /** Short tool label persisted in the Manifest, e.g. "biome" or "eslint-flat". */
+  readonly tool: string;
+  readonly paths: readonly string[];
+  /** Paths that are standalone files and can therefore be moved aside by Backup & replace. */
+  readonly replaceablePaths: readonly string[];
+  readonly compatible: boolean;
+  readonly resolutions: readonly BrownfieldResolution[];
+  readonly defaultResolution: BrownfieldResolution;
+  /** Set when merge/replace would mix an older installed major with kanon's preset major. */
+  readonly majorMismatch?: MajorVersionMismatch;
+}
+
+/** What the user (or a non-interactive caller) asked for; resolved against detection by the planner. */
+export interface BrownfieldChoice {
+  readonly resolution: BrownfieldResolution;
+  readonly upgradeMajor?: boolean;
+}
+
+/** Resolved decision handed to `planArtifacts` and persisted in `.kanon.json`. */
+export interface BrownfieldRecord {
+  readonly resolution: BrownfieldResolution;
+  readonly tool: string;
+  readonly paths: readonly string[];
+  readonly backups?: readonly string[];
+  readonly upgradeMajor?: boolean;
+}
+
+export interface BrownfieldDetectContext {
+  readonly facts: RepoFacts;
+  readonly templatesDir: string;
 }
 
 export interface AgentTaskSpec {
@@ -153,6 +218,7 @@ export interface ComponentContext<TOptions = Record<string, unknown>> {
   readonly selectedComponents: ReadonlySet<ComponentId>;
   readonly allOptions: ReadonlyMap<ComponentId, Record<string, unknown>>;
   readonly templatesDir: string;
+  readonly brownfield?: BrownfieldRecord;
 }
 
 export interface ComponentDefinition<TOptions extends Record<string, unknown> = Record<string, unknown>> {
@@ -167,6 +233,8 @@ export interface ComponentDefinition<TOptions extends Record<string, unknown> = 
   readonly optionsSchema: z.ZodType<TOptions>;
   defaultOptions(facts: RepoFacts): TOptions;
   planArtifacts(ctx: ComponentContext<TOptions>): ComponentBlueprint;
+  /** Optional brownfield hook: report pre-existing repo equivalents this Component would otherwise duplicate. */
+  detectBrownfield?(ctx: BrownfieldDetectContext): BrownfieldDetection | undefined;
 }
 
 export interface TrackedFileRecord {
@@ -196,6 +264,7 @@ export interface InstalledComponentRecord {
   readonly ownedJsonKeys: Readonly<Record<string, readonly string[]>>;
   readonly skillNames?: readonly string[];
   readonly agentTask?: AgentTaskRecord;
+  readonly brownfield?: BrownfieldRecord;
 }
 
 export interface KanonManifest {
@@ -216,7 +285,21 @@ export type PlannedOp =
       readonly kind: "noop";
       readonly componentId: ComponentId;
       readonly path: string;
-      readonly reason: "up-to-date" | "repo-owned-exists";
+      readonly reason: "up-to-date" | "repo-owned-exists" | "adopted";
+    }
+  | {
+      readonly kind: "adopt";
+      readonly componentId: ComponentId;
+      readonly path: string;
+      readonly tool: string;
+      readonly reason: "selected" | "major-mismatch";
+    }
+  | {
+      readonly kind: "replace";
+      readonly componentId: ComponentId;
+      readonly path: string;
+      readonly backupPath: string;
+      readonly tool: string;
     }
   | {
       readonly kind: "create";
@@ -309,6 +392,8 @@ export interface ReconciliationPlan {
     readonly upgrade: number;
     readonly patch: number;
     readonly conflict: number;
+    readonly adopt: number;
+    readonly replace: number;
     readonly localDrift: number;
     readonly noop: number;
     readonly queueAgent: number;

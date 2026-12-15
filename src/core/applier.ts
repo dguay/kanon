@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { saveManifest, serializeManifest } from "./manifest.js";
 import { syncSkillMirrors } from "./patchers/mirror.js";
@@ -74,10 +74,26 @@ export async function applyPlan(
   for (const op of plan.operations) {
     switch (op.kind) {
       case "noop":
+      case "adopt":
       case "local-drift":
       case "queue-agent":
       case "flag-stale-agent":
         break;
+
+      case "replace": {
+        // Move (never copy) so the tool cannot see two competing configs; the planner already picked a free name.
+        const absSrc = resolve(plan.rootDir, op.path);
+        const absBackup = resolve(plan.rootDir, op.backupPath);
+        if (existsSync(absSrc)) {
+          if (existsSync(absBackup)) {
+            throw new Error(`Refusing to overwrite existing backup ${op.backupPath}; re-run kanon to re-plan.`);
+          }
+          mkdirSync(dirname(absBackup), { recursive: true });
+          renameSync(absSrc, absBackup);
+          backupFiles.push(op.backupPath);
+        }
+        break;
+      }
 
       case "create":
         writeAtomicFile(plan.rootDir, op.path, op.content, op.executable);
