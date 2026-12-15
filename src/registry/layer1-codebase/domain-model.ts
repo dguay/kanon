@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ComponentDefinition } from "../../core/types.js";
+import { adoptionTask, boundDocs, detectExistingDocs } from "../brownfield-hybrid.js";
 
 const optionsSchema = z.object({
   multiContext: z.boolean(),
@@ -51,12 +52,41 @@ export const domainModelComponent: ComponentDefinition<DomainModelOptions> = {
   defaultSelected: true,
   templateVersion: 1,
   optionsSchema,
+  detectBrownfield(ctx) {
+    return detectExistingDocs(
+      ctx.facts,
+      "glossary",
+      [
+        { path: "GLOSSARY.md", stub: GLOSSARY_STARTER },
+        { path: "GLOSSARY-MAP.md", stub: GLOSSARY_MAP_STARTER },
+      ],
+      "domain-modeling",
+    );
+  },
   defaultOptions(facts) {
     return {
       multiContext: facts.existingFiles.has("GLOSSARY-MAP.md"),
     };
   },
   planArtifacts(ctx) {
+    const docs = boundDocs(ctx.brownfield);
+    if (docs !== undefined && ctx.brownfield !== undefined) {
+      // Existing domain docs stay the source of truth: no stubs, no seeding pass over them.
+      return {
+        files: [],
+        agentTask: adoptionTask({
+          resolution: ctx.brownfield.resolution === "audit" ? "audit" : "adopt",
+          names: docs,
+          paths: docs,
+          maintainSkill: "domain-modeling",
+          label: "domain glossary",
+          templateVersion: 1,
+          defaultCoveredPaths: ["src/**"],
+          proofStandard: `${docs.join(", ")} list real repo domain concepts devoid of implementation details, with zero unresolved term collisions; existing terms are kept.`,
+        }),
+      };
+    }
+
     const glossaryPath = ctx.options.multiContext ? "GLOSSARY-MAP.md" : "GLOSSARY.md";
     return {
       files: [

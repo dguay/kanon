@@ -9,6 +9,7 @@ import {
   type BrownfieldRecord,
   type ComponentId,
   type FileHash,
+  type HybridAdoptionSpec,
   type InstalledComponentRecord,
   type KanonManifest,
   type MirrorConflictRecord,
@@ -46,6 +47,12 @@ const staticConfigMergeSchema = z.object({
   syntax: z.enum(["js", "shell", "yaml"]).optional(),
 });
 
+const hybridAdoptionSchema = z.object({
+  resolution: z.enum(["adopt", "audit"]),
+  names: z.array(z.string().min(1)),
+  requiredSections: z.array(z.string().min(1)).optional(),
+});
+
 const agentTaskRecordSchema = z.object({
   generatorSkill: z.string().min(1),
   maintainSkill: z.string().min(1).optional(),
@@ -59,14 +66,22 @@ const agentTaskRecordSchema = z.object({
   completedAt: z.string().optional(),
   note: z.string().optional(),
   merge: staticConfigMergeSchema.optional(),
+  adoption: hybridAdoptionSchema.optional(),
+});
+
+const boundSkillSchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  origin: z.string().min(1).optional(),
 });
 
 const brownfieldRecordSchema = z.object({
-  resolution: z.enum(["adopt", "merge", "replace"]),
+  resolution: z.enum(["adopt", "merge", "audit", "separate", "replace"]),
   tool: z.string().min(1),
   paths: z.array(z.string()),
   backups: z.array(z.string()).optional(),
   upgradeMajor: z.boolean().optional(),
+  skills: z.array(boundSkillSchema).optional(),
 });
 
 const mirrorConflictRecordSchema = z.object({
@@ -114,6 +129,23 @@ function normalizeBrownfieldRecord(raw: z.infer<typeof brownfieldRecordSchema>):
     paths: raw.paths,
     ...(raw.backups !== undefined ? { backups: raw.backups } : {}),
     ...(raw.upgradeMajor !== undefined ? { upgradeMajor: raw.upgradeMajor } : {}),
+    ...(raw.skills !== undefined
+      ? {
+          skills: raw.skills.map((skill) => ({
+            name: skill.name,
+            path: skill.path,
+            ...(skill.origin !== undefined ? { origin: skill.origin } : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+function normalizeAdoption(raw: z.infer<typeof hybridAdoptionSchema>): HybridAdoptionSpec {
+  return {
+    resolution: raw.resolution,
+    names: raw.names,
+    ...(raw.requiredSections !== undefined ? { requiredSections: raw.requiredSections } : {}),
   };
 }
 
@@ -165,6 +197,7 @@ function normalizeComponentRecord(
                   },
                 }
               : {}),
+            ...(raw.agentTask.adoption !== undefined ? { adoption: normalizeAdoption(raw.agentTask.adoption) } : {}),
           },
         }
       : {}),

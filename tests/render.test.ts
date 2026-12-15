@@ -18,6 +18,8 @@ const facts: RepoFacts = {
   frameworks: ["node"],
   existingFiles: new Set(["package.json"]),
   existingSkillDirs: [],
+  existingSkills: [],
+  hybridDocs: {},
   toolConfigs: [],
   toolMajors: {},
 };

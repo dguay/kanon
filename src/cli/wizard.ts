@@ -24,6 +24,7 @@ import {
   type AgentRunnerId,
   type BrownfieldChoice,
   type BrownfieldDetection,
+  type BrownfieldRecord,
   type BrownfieldResolution,
   type ComponentId,
   type ConflictResolution,
@@ -168,6 +169,13 @@ function createClackPrompts(): WizardPrompts {
 
 type ReturningAction = "update" | "components" | "settings" | "exit";
 
+/** How a Hybrid Component names the new skill it creates (`<prefix><option value>`). */
+const NEW_SKILL_NAMING: Partial<Record<ComponentId, { readonly optionKey: string; readonly prefix: string }>> = {
+  "runtime-verification": { optionKey: "appName", prefix: "verify-" },
+  "debug-skill": { optionKey: "appName", prefix: "debug-" },
+  "formal-verification": { optionKey: "areaName", prefix: "verify-formal-" },
+};
+
 function brownfieldOption(
   resolution: BrownfieldResolution,
   detection: BrownfieldDetection,
@@ -178,7 +186,10 @@ function brownfieldOption(
       return {
         value: "adopt",
         label: `Adopt as-is${recommended}`,
-        hint: "Keep your config and record it in .kanon.json; skip kanon presets, packages, and scripts",
+        hint:
+          detection.maintainSkill !== undefined
+            ? "Bind it under its own name, mark it completed at HEAD, and track drift via maintain-*; no stubs, no regeneration"
+            : "Keep your config and record it in .kanon.json; skip kanon presets, packages, and scripts",
       };
     case "merge":
       return {
@@ -186,11 +197,23 @@ function brownfieldOption(
         label: `Merge/wire preset${recommended}`,
         hint: "Write kanon presets to wire into your existing config; your config stays untouched",
       };
+    case "audit":
+      return {
+        value: "audit",
+        label: `Audit & upgrade via /${detection.maintainSkill ?? "maintain-*"}${recommended}`,
+        hint: "Keep existing instructions and queue an in-place upgrade to kanon's structure (validated before completion)",
+      };
+    case "separate":
+      return {
+        value: "separate",
+        label: `Create separate${recommended}`,
+        hint: "Leave existing skills untouched and create a new kanon skill alongside them",
+      };
     case "replace":
       return {
         value: "replace",
         label: `Backup & replace${recommended}`,
-        hint: `Move ${detection.replaceablePaths.join(", ")} to *.kanon.bak and scaffold kanon's config`,
+        hint: `Move ${detection.replaceablePaths.join(", ")} to *.kanon.bak and scaffold kanon's ${detection.skills !== undefined || detection.maintainSkill !== undefined ? "own version" : "config"}`,
       };
     default: {
       const _exhaustive: never = resolution;
@@ -199,19 +222,83 @@ function brownfieldOption(
   }
 }
 
+const NEW_SKILL_OPTION = "+new";
+
+/**
+ * Multi-select for Hybrid skill detections with several matches: which existing skills to bind (Adopt as-is or Audit &
+ * upgrade, optionally creating a new skill alongside), keep indexed next to a new skill, or back up.
+ */
+async function promptSkillSelection(
+  ui: WizardPrompts,
+  componentId: ComponentId,
+  detection: BrownfieldDetection,
+  resolution: BrownfieldResolution,
+  newSkillName: string | undefined,
+  recorded: BrownfieldRecord | undefined,
+): Promise<BrownfieldChoice> {
+  const candidates = detection.skills ?? [];
+  const previouslyBound = new Set((recorded?.skills ?? []).map((skill) => skill.name));
+  if (candidates.length < 2) {
+    return { resolution };
+  }
+  const binding = resolution === "adopt" || resolution === "audit";
+  const message =
+    resolution === "replace"
+      ? `${componentId}: which existing skills should be backed up to *.kanon.bak?`
+      : resolution === "separate"
+        ? `${componentId}: which existing skills should stay indexed (untouched) next to the new skill?`
+        : `${componentId}: which existing skills should kanon bind? (names are kept verbatim)`;
+  const picked = await ui.multiselect<string>({
+    message,
+    required: false,
+    initialValues: candidates
+      .map((skill) => skill.name)
+      .filter((name) => previouslyBound.size === 0 || previouslyBound.has(name)),
+    options: [
+      ...candidates.map((skill) => ({
+        value: skill.name,
+        label: skill.name,
+        hint: skill.mirrorOnly ? `${skill.path}, only in a mirror folder` : skill.path,
+      })),
+      ...(binding
+        ? [
+            {
+              value: NEW_SKILL_OPTION,
+              label: `Also create a new ${newSkillName ?? "kanon"} skill alongside`,
+              hint: "The selected skills stay untouched and indexed; kanon generates the new one",
+            },
+          ]
+        : []),
+    ],
+  });
+  const skills = picked.filter((name) => name !== NEW_SKILL_OPTION);
+  return { resolution: binding && picked.includes(NEW_SKILL_OPTION) ? "separate" : resolution, skills };
+}
+
 async function promptBrownfield(
   ui: WizardPrompts,
   componentId: ComponentId,
   detection: BrownfieldDetection,
-  recorded: BrownfieldResolution | undefined,
+  recordedRecord: BrownfieldRecord | undefined,
+  newSkillName?: string,
 ): Promise<BrownfieldChoice> {
+  const recorded = recordedRecord?.resolution;
   const initialValue =
     recorded !== undefined && detection.resolutions.includes(recorded) ? recorded : detection.defaultResolution;
+  const found =
+    detection.skills !== undefined
+      ? `${detection.tool} (${detection.skills.map((skill) => skill.path).join(", ")})`
+      : detection.maintainSkill !== undefined
+        ? `${detection.tool} (${detection.paths.join(", ")})`
+        : `${detection.tool} config (${detection.paths.join(", ")})`;
   const resolution = await ui.select<BrownfieldResolution>({
-    message: `${componentId}: found existing ${detection.tool} config (${detection.paths.join(", ")}). How should kanon handle it?`,
+    message: `${componentId}: found existing ${found}. How should kanon handle it?`,
     initialValue,
     options: detection.resolutions.map((r) => brownfieldOption(r, detection)),
   });
+  if (detection.skills !== undefined) {
+    return promptSkillSelection(ui, componentId, detection, resolution, newSkillName, recordedRecord);
+  }
 
   const mismatch = detection.majorMismatch;
   if (resolution === "adopt" || mismatch === undefined) {
@@ -252,6 +339,20 @@ function mirrorConflictOption(
 ): SelectOption<MirrorConflictResolution> {
   const recommended = resolution === initialValue ? " (Recommended)" : "";
   const linkVerb = strategy === "symlink" ? "symlink" : "copy";
+  if (op.adoptedSkill === true && resolution === "promote") {
+    return {
+      value: "promote",
+      label: `Promote to ${op.canonicalPath.slice(0, -op.skillName.length)} & link back${recommended}`,
+      hint: `Move it to ${op.canonicalPath} and ${linkVerb} ${op.path} back to it`,
+    };
+  }
+  if (op.adoptedSkill === true && resolution === "adopt") {
+    return {
+      value: "adopt",
+      label: `Keep in place${recommended}`,
+      hint: `Leave ${op.path} where it is; kanon tracks it there`,
+    };
+  }
   switch (resolution) {
     case "promote":
       return {
@@ -293,7 +394,10 @@ async function promptMirrorConflicts(
     const initialValue = resolutions.includes(op.defaultResolution) ? op.defaultResolution : "replace";
     const found = op.found === "symlink" ? `a symlink to ${op.linkTarget ?? "?"}` : `an existing ${op.found}`;
     const choice = await ui.select<MirrorConflictResolution>({
-      message: `Skill mirror ${op.path} is ${found}, not kanon's link to ${op.canonicalPath}. How should kanon handle it?`,
+      message:
+        op.adoptedSkill === true
+          ? `Adopted skill ${op.skillName} exists only in a mirror folder (${op.path}). Where should it live?`
+          : `Skill mirror ${op.path} is ${found}, not kanon's link to ${op.canonicalPath}. How should kanon handle it?`,
       initialValue,
       options: resolutions.map((r) => mirrorConflictOption(r, op, strategy, initialValue)),
     });
@@ -626,8 +730,8 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     optionsByComponent.set("formal-verification", { areaName: areaName.trim(), tool });
   }
 
-  // 4b. Brownfield: existing repo equivalents (e.g. a linter config) for new or explicitly reconfigured components.
-  // Installed components keep their recorded decision, so plain re-runs never re-prompt.
+  // 4b. Brownfield: existing repo equivalents (a linter config, verification skills, a glossary) for new or explicitly
+  // reconfigured components. Installed components keep their recorded decision, so plain re-runs never re-prompt.
   const brownfieldChoices = new Map<ComponentId, BrownfieldChoice>();
   for (const id of selectedComponents) {
     const def = available.find((d) => d.id === id);
@@ -635,11 +739,44 @@ export async function runWizard(opts: WizardOptions): Promise<number> {
     if (def === undefined || (prevRecord !== undefined && !pickComponents)) {
       continue;
     }
-    const detection = detectComponentBrownfield(def, facts, templatesDir, prevRecord);
+    const detection = detectComponentBrownfield(def, facts, templatesDir, prevRecord, manifest);
     if (detection === undefined) {
       continue;
     }
-    brownfieldChoices.set(id, await promptBrownfield(ui, id, detection, prevRecord?.brownfield?.resolution));
+    const naming = NEW_SKILL_NAMING[id];
+    const currentName = (): string | undefined => {
+      if (naming === undefined) return undefined;
+      const value =
+        optionsByComponent.get(id)?.[naming.optionKey] ??
+        prevRecord?.options[naming.optionKey] ??
+        def.defaultOptions(facts)[naming.optionKey];
+      return typeof value === "string" ? `${naming.prefix}${value}` : undefined;
+    };
+    const choice = await promptBrownfield(ui, id, detection, prevRecord?.brownfield, currentName());
+    brownfieldChoices.set(id, choice);
+
+    // A new kanon skill must not collide with an existing one that stays in place.
+    const newName = currentName();
+    const createsNewSkill = choice.resolution === "separate" || choice.resolution === "replace";
+    if (naming !== undefined && newName !== undefined && createsNewSkill) {
+      const movedAside = new Set(
+        choice.resolution === "replace" ? (choice.skills ?? detection.skills?.map((s) => s.name) ?? []) : [],
+      );
+      const taken = new Set((detection.skills ?? []).map((s) => s.name).filter((name) => !movedAside.has(name)));
+      if (taken.has(newName)) {
+        const value = await ui.text({
+          message: `${newName} already exists and stays in place. Name suffix for the new ${naming.prefix}<name> skill`,
+          initialValue: "",
+          validate: (v) =>
+            v.trim().length === 0
+              ? "A name is required"
+              : taken.has(`${naming.prefix}${v.trim()}`)
+                ? `${naming.prefix}${v.trim()} already exists`
+                : undefined,
+        });
+        optionsByComponent.set(id, { ...(optionsByComponent.get(id) ?? {}), [naming.optionKey]: value.trim() });
+      }
+    }
   }
 
   // 4c. Automated agent CLI runner selection (asked after brownfield answers: Merge/wire preset queues an agent task)

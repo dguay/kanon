@@ -1,11 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { z } from "zod";
+import { hashDocContent } from "./hybrid-adoption.js";
 import { getGitHead } from "./manifest.js";
 import {
   SKILL_MIRROR_TARGETS,
   type DetectedPackageJson,
+  type DetectedSkill,
+  type FileHash,
   type PackageManager,
   type DetectedToolConfig,
   type RepoFacts,
@@ -122,7 +125,69 @@ const PROBED_FILES = [
   "mise.toml",
 ] as const;
 
-const SKILL_DIRS = [".agents/skills", ...SKILL_MIRROR_TARGETS] as const;
+const CANONICAL_SKILLS_DIR = ".agents/skills";
+const SKILL_DIRS = [CANONICAL_SKILLS_DIR, ...SKILL_MIRROR_TARGETS] as const;
+
+/** Hybrid documents a Component may adopt instead of overwriting (compared against kanon's stubs by content hash). */
+const HYBRID_DOCS = ["GLOSSARY.md", "GLOSSARY-MAP.md", "verification/bombadil/spec.ts"] as const;
+
+/** Frontmatter line of the draft `SKILL.md` stubs kanon scaffolds for Hybrid skills before `/kanon-bootstrap` runs. */
+const KANON_SKILL_STUB = /^description: Pending \/kanon-bootstrap generation\./m;
+
+function realpathOrUndefined(absPath: string): string | undefined {
+  try {
+    return realpathSync(absPath);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Lists every skill directory (an entry holding `SKILL.md`) in the canonical skills folder and each mirror folder.
+ * Mirror entries resolving to the canonical skill of the same name (kanon's links), whole mirror folders aliasing the
+ * canonical folder, and `*.kanon.bak` backups are skipped. Read-only.
+ */
+function detectExistingSkills(rootDir: string): DetectedSkill[] {
+  const skills: DetectedSkill[] = [];
+  const canonicalReal = realpathOrUndefined(resolve(rootDir, CANONICAL_SKILLS_DIR));
+  for (const root of SKILL_DIRS) {
+    const absRoot = resolve(rootDir, root);
+    const rootReal = realpathOrUndefined(absRoot);
+    if (rootReal === undefined || (root !== CANONICAL_SKILLS_DIR && rootReal === canonicalReal)) {
+      continue;
+    }
+    let names: string[];
+    try {
+      names = readdirSync(absRoot).sort((a, b) => a.localeCompare(b));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (name.startsWith(".") || name.endsWith(".kanon.bak")) continue;
+      const skillFile = resolve(absRoot, name, "SKILL.md");
+      if (!existsSync(skillFile) || !statSync(skillFile).isFile()) continue;
+      if (root !== CANONICAL_SKILLS_DIR) {
+        const entryReal = realpathOrUndefined(resolve(absRoot, name));
+        const canonicalEntryReal = realpathOrUndefined(resolve(rootDir, CANONICAL_SKILLS_DIR, name));
+        if (entryReal !== undefined && entryReal === canonicalEntryReal) continue;
+      }
+      const pendingStub = KANON_SKILL_STUB.test(readFileSync(skillFile, "utf8"));
+      skills.push({ name, path: `${root}/${name}`, root, pendingStub });
+    }
+  }
+  return skills;
+}
+
+function detectHybridDocs(rootDir: string): Record<string, FileHash> {
+  const docs: Record<string, FileHash> = {};
+  for (const rel of HYBRID_DOCS) {
+    const abs = resolve(rootDir, rel);
+    if (existsSync(abs) && statSync(abs).isFile()) {
+      docs[rel] = hashDocContent(readFileSync(abs, "utf8"));
+    }
+  }
+  return docs;
+}
 
 interface ReadPackageJsonResult {
   readonly packageJson: DetectedPackageJson;
@@ -315,6 +380,8 @@ export function inspectRepo(rootDir: string): RepoFacts {
     frameworks,
     existingFiles,
     existingSkillDirs,
+    existingSkills: detectExistingSkills(absRoot),
+    hybridDocs: detectHybridDocs(absRoot),
     toolConfigs: detectToolConfigs(absRoot, packageJsonRead?.embeddedConfigKeys ?? new Set()),
     toolMajors: detectToolMajors(absRoot, packageJson),
   };

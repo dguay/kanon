@@ -116,6 +116,27 @@ When you link skills into `.claude/skills`, `.cursor/skills`, `.github/skills`, 
 
 Other skills in those folders are never touched. With the copy strategy, kanon refreshes a copy only when it still matches the canonical skill byte for byte. An edited copy is reported as a conflict.
 
+### Existing verification skills, glossaries, and fuzz specs (Hybrid Components)
+
+Hybrid Components also check for work the repo already has, so the agent pass (Phase 2) never overwrites it. Skills are looked up by name in `.agents/skills/` and every mirror folder (`.claude/skills/`, `.cursor/skills/`, `.github/skills/`, `.gemini/skills/`, `.codex/skills/`):
+
+| Component | Detected | Maintained by |
+| --- | --- | --- |
+| `runtime-verification` | skills named `verify` or `verify-*` (not `verify-formal*`) | `/maintain-verification-skill` |
+| `formal-verification` | skills named `verify-formal`, `verify-formal-*`, or `formal-verify*` | `/maintain-formal-verification-skill` |
+| `debug-skill` | skills named `debug` or `debug-*` | `/maintain-debug-skill` |
+| `domain-model` | `GLOSSARY.md`, `GLOSSARY-MAP.md` | `/domain-modeling` |
+| `ui-fuzzing-bombadil` | `verification/bombadil/spec.ts` | `/maintain-verification-skill` |
+
+Files that still match kanon's own stub, ignoring line endings and trailing whitespace, are not offered. That includes leftover `(Pending Bootstrap)` skills. When several skills match, you pick which ones to bind. Their names are kept as they are (for example `verify` or `verify-web`) in `.kanon.json`, `AGENTS.md`, `kanon status`, and the `maintain-*` prompts. You then pick one of these:
+
+- **Adopt as-is** (default): binds the Component to the existing paths and writes no stubs (no `features/README.md`, no `verify-<app>`). It marks the Component's agent task completed at the current `HEAD` (`syncCommit`), so Phase 2 skips it. Later source changes are flagged as outdated and synced with the Component's `maintain-*` skill.
+- **Audit & upgrade via `maintain-*`**: keeps the existing instructions and queues the `maintain-*` skill (not `create-*`) to upgrade them in place. kanon refuses to mark it complete until each `SKILL.md` has the required section headings: Launch, Doctor, Drive, Evidence, and Cleanup, plus `features/README.md`, for runtime verification; Triage, Logs, State, and Reproduce for debug; Covered, Bounds, and Rerun for formal verification.
+- **Create separate**: leaves the existing skills untouched and indexes them in `AGENTS.md`. kanon then creates its own new skill next to them. You can also get this by ticking "Also create a new ... skill alongside" in the skill multi-select. If kanon's default name is already taken, you're asked for another one.
+- **Backup & replace**: moves the selected skill directories or documents to `*.kanon.bak` and scaffolds kanon's own.
+
+If an adopted skill exists only in a mirror folder (for example `.claude/skills/verify`), you're asked to **Promote to `.agents/skills/` & link back** (the default) or **Keep in place**. Promotion uses the mirror conflict flow above. It also links back into that mirror folder even if you did not pick it as a mirror target. Re-runs keep every recorded decision, with zero prompts and zero file changes.
+
 ## Dependencies & curated references
 
 ### `kanon` CLI runtime & build dependencies

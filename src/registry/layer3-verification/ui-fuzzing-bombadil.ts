@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { ComponentDefinition, MarkerPatchSpec } from "../../core/types.js";
+import { adoptionTask, boundDocs, detectExistingDocs } from "../brownfield-hybrid.js";
 import { presetPackage } from "../versions.js";
 
 const optionsSchema = z.object({
@@ -31,6 +32,14 @@ export const uiFuzzingBombadilComponent: ComponentDefinition<BombadilOptions> = 
   defaultSelected: false,
   templateVersion: 1,
   optionsSchema,
+  detectBrownfield(ctx) {
+    return detectExistingDocs(
+      ctx.facts,
+      "bombadil-spec",
+      [{ path: "verification/bombadil/spec.ts", stub: STARTER_SPEC }],
+      "maintain-verification-skill",
+    );
+  },
   defaultOptions() {
     return {
       targetUrl: "http://localhost:3000",
@@ -77,14 +86,19 @@ jobs:
       });
     }
 
+    const adopted = boundDocs(ctx.brownfield);
+    const proofStandard = `Run fuzz:ui against a local build and verify Bombadil executes cleanly and writes inspectable trace output.`;
     return {
-      files: [
-        {
-          path: specPath,
-          ownership: "scaffold-once",
-          content: STARTER_SPEC,
-        },
-      ],
+      files:
+        adopted !== undefined
+          ? []
+          : [
+              {
+                path: specPath,
+                ownership: "scaffold-once",
+                content: STARTER_SPEC,
+              },
+            ],
       markerPatches,
       jsonPatches: [
         {
@@ -99,15 +113,27 @@ jobs:
         },
       ],
       packages: [presetPackage(ctx.templatesDir, "@antithesishq/bombadil")],
-      agentTask: {
-        generatorSkill: "create-verification-skill",
-        maintainSkill: "maintain-verification-skill",
-        templateVersion: 1,
-        expectedPaths: [specPath],
-        defaultCoveredPaths: ["src/**", specPath],
-        summary: `Tailor ${specPath} with domain DOM extractors, temporal invariants (always/eventually), and safe action constraints for ${ctx.options.targetUrl}.`,
-        proofStandard: `Run fuzz:ui against a local build and verify Bombadil executes cleanly and writes inspectable trace output.`,
-      },
+      agentTask:
+        adopted !== undefined && ctx.brownfield !== undefined
+          ? adoptionTask({
+              resolution: ctx.brownfield.resolution === "audit" ? "audit" : "adopt",
+              names: adopted,
+              paths: adopted,
+              maintainSkill: "maintain-verification-skill",
+              label: "Bombadil spec",
+              templateVersion: 1,
+              defaultCoveredPaths: ["src/**", ...adopted],
+              proofStandard,
+            })
+          : {
+              generatorSkill: "create-verification-skill",
+              maintainSkill: "maintain-verification-skill",
+              templateVersion: 1,
+              expectedPaths: [specPath],
+              defaultCoveredPaths: ["src/**", specPath],
+              summary: `Tailor ${specPath} with domain DOM extractors, temporal invariants (always/eventually), and safe action constraints for ${ctx.options.targetUrl}.`,
+              proofStandard,
+            },
     };
   },
 };
