@@ -4,29 +4,60 @@
       "name": "pstack",
       "repo": "cursor/plugins",
       "branch": "main",
-      "pinnedCommit": "4501e28d1c34b53c9feb6f7490637feef4e6b46a",
+      "pinnedCommit": "ddb8f8d2a0ba1b73f23431b5f03c80a3dfc6a108",
       "basePath": "pstack/skills",
       "skills": [
-        { "name": "correct", "target": "correct/SKILL.md" },
-        { "name": "create-verification-skill", "target": "create-verification-skill/SKILL.md" },
-        { "name": "maintain-verification-skill", "target": "maintain-verification-skill/SKILL.md" },
-        { "name": "create-formal-verification-skill", "target": "create-formal-verification-skill/SKILL.md" },
-        { "name": "maintain-formal-verification-skill", "target": "maintain-formal-verification-skill/SKILL.md" },
-        { "name": "statechart", "target": "statechart/SKILL.md" },
-        { "name": "no-prose", "target": "no-prose/SKILL.md" },
-        { "name": "no-comments", "target": "no-comments/SKILL.md" }
+        {
+          "name": "correct",
+          "target": "correct/SKILL.md"
+        },
+        {
+          "name": "create-verification-skill",
+          "target": "create-verification-skill/SKILL.md"
+        },
+        {
+          "name": "maintain-verification-skill",
+          "target": "maintain-verification-skill/SKILL.md"
+        },
+        {
+          "name": "create-formal-verification-skill",
+          "target": "create-formal-verification-skill/SKILL.md"
+        },
+        {
+          "name": "maintain-formal-verification-skill",
+          "target": "maintain-formal-verification-skill/SKILL.md"
+        },
+        {
+          "name": "statechart",
+          "target": "statechart/SKILL.md"
+        },
+        {
+          "name": "no-prose",
+          "target": "no-prose/SKILL.md"
+        },
+        {
+          "name": "no-comments",
+          "target": "no-comments/SKILL.md"
+        }
       ]
     },
     {
       "name": "mattpocock-skills",
       "repo": "mattpocock/skills",
       "branch": "main",
-      "pinnedCommit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "pinnedCommit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
       "basePath": "skills/engineering",
       "skills": [
-        { "name": "domain-modeling", "target": "vendor/domain-modeling/SKILL.md" },
-        { "name": "codebase-design", "target": "vendor/codebase-design/SKILL.md" }
+        {
+          "name": "domain-modeling",
+          "target": "vendor/domain-modeling/SKILL.md"
+        },
+        {
+          "name": "codebase-design",
+          "target": "vendor/codebase-design/SKILL.md"
+        }
       ]
     }
-  ]
+  ],
+  "lastSyncedAt": "2026-12-16T14:58:24.788Z"
 }

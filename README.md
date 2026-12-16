@@ -64,9 +64,10 @@ kanon agent-plan        # Internal bridge command for manual /kanon-bootstrap ru
 `kanon` bundles audited, harness-agnostic copies of upstream skills and pins curated npm preset versions in `src/templates/presets/versions.json` so target repos stay reproducible and offline-safe. Inside this repository:
 
 ```sh
-pnpm run sync-upstream             # Check upstream skill commits AND latest npm preset versions
-pnpm run sync-upstream -- --write  # Pull upstream skills, tokenize {{skillsDir}}, and bump versions.json
-git diff src/templates/            # Audit changes before committing
+pnpm run sync-upstream                        # Check upstream skill commits AND latest npm preset versions
+pnpm run sync-upstream -- --write --skills-only  # Pull exact upstream skills (including companion files), tokenize {{skillsDir}}, update UPSTREAM.json
+pnpm run sync-upstream -- --write             # Sync skills AND bump curated npm versions in versions.json
+git diff src/templates/                       # Audit changes before committing
 ./check.sh
 ```
 

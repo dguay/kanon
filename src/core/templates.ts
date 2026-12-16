@@ -65,9 +65,10 @@ export function loadTemplateDirectory(
       } else if (stat.isFile()) {
         const raw = readFileSync(nextAbs, "utf8");
         const isExec = (stat.mode & 0o111) !== 0;
+        const shouldRender = entry.endsWith(".md") || entry.endsWith(".tmpl");
         collected.push({
           relativePath: nextRel,
-          content: renderTemplate(raw, variables),
+          content: shouldRender ? renderTemplate(raw, variables) : raw,
           executable: isExec,
         });
       }
