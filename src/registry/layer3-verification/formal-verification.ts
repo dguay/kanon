@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { loadTemplateFile } from "../../core/templates.js";
-import type { ComponentDefinition } from "../../core/types.js";
+import { loadTemplateDirectory } from "../../core/templates.js";
+import type { ComponentDefinition, DesiredFile } from "../../core/types.js";
 import {
   adoptionTask,
   boundSkills,
@@ -40,21 +40,21 @@ export const formalVerificationComponent: ComponentDefinition<FormalVerification
   planArtifacts(ctx) {
     const verifySkillName = `verify-formal-${ctx.options.areaName}`;
     const verifySkillPath = `${ctx.skills.canonicalDir}/${verifySkillName}/SKILL.md`;
-    const statechartSkill = loadTemplateFile(ctx.templatesDir, "skills/statechart/SKILL.md", {
+    const statechartFiles: DesiredFile[] = loadTemplateDirectory(ctx.templatesDir, "skills/statechart", {
       skillsDir: ctx.skills.canonicalDir,
-    });
-    const statechartFile = {
-      path: `${ctx.skills.canonicalDir}/statechart/SKILL.md`,
+    }).map((entry) => ({
+      path: `${ctx.skills.canonicalDir}/statechart/${entry.relativePath}`,
       ownership: "managed",
-      content: statechartSkill,
-    } as const;
+      content: entry.content,
+      ...(entry.executable ? { executable: true } : {}),
+    }));
 
     const bound = boundSkills(ctx.brownfield);
     if (bound !== undefined && ctx.brownfield !== undefined) {
       // Existing formal skills keep their names, models, and toolchain; only the managed statechart helper is added.
       const names = bound.map((skill) => skill.name);
       return {
-        files: [statechartFile],
+        files: statechartFiles,
         skillNames: ["statechart", ...names],
         agentTask: adoptionTask({
           resolution: ctx.brownfield.resolution === "audit" ? "audit" : "adopt",
@@ -104,7 +104,7 @@ Run \`/kanon-bootstrap\` (or \`/create-formal-verification-skill\`) to populate 
           ownership: "scaffold-once",
           content: draftVerifySkill,
         },
-        statechartFile,
+        ...statechartFiles,
       ],
       markerPatches: [
         {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -112,9 +112,15 @@ describe("fresh TypeScript/React repository end-to-end", () => {
     expect(existsSync(join(repo, ".agents/skills/debug-acme-app/SKILL.md"))).toBe(true);
     expect(existsSync(join(repo, "verification/bombadil/spec.ts"))).toBe(true);
     expect(existsSync(join(repo, ".agents/skills/statechart/SKILL.md"))).toBe(true);
+    expect(statSync(join(repo, ".agents/skills/statechart/scripts/statechart")).mode & 0o111).not.toBe(0);
+    expect(existsSync(join(repo, ".agents/skills/create-verification-skill/references/feature-map-example/README.md"))).toBe(true);
     expect(existsSync(join(repo, ".agents/skills/correct/SKILL.md"))).toBe(true);
+    expect(readFileSync(join(repo, ".agents/skills/correct/SKILL.md"), "utf8")).toContain(
+      "disable-model-invocation: true",
+    );
     expect(existsSync(join(repo, ".agents/skills/kanon-bootstrap/SKILL.md"))).toBe(true);
     expect(existsSync(join(repo, ".agents/skills/domain-modeling/SKILL.md"))).toBe(true);
+    expect(existsSync(join(repo, ".agents/skills/domain-modeling/GLOSSARY-FORMAT.md"))).toBe(true);
     expect(existsSync(join(repo, "AGENTS.md"))).toBe(true);
     expect(existsSync(join(repo, ".github/pull_request_template.md"))).toBe(true);
 

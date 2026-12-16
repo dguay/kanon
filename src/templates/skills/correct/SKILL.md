@@ -1,31 +1,34 @@
 ---
 name: correct
-description: Find recurring mistakes agents repeat in this repo and make each impossible at the highest Poteto Pyramid layer (architecture, types, lint with replacement message, test, docs last). Prove each check fails on a real past mistake. Use for /correct.
+description: "Find the mistakes agents keep repeating in this repo and make each one impossible. Try architecture first, then types, then a lint whose error names the fix, then a test, and write docs last. Prove each check fails on a real past mistake. Repeat this each time the operator corrects you. Use for /correct."
+disable-model-invocation: true
 ---
+
+<!-- Synced from cursor/plugins@ddb8f8d2a0ba (pstack/skills/correct/SKILL.md). Review diff before committing. -->
 
 # Correct
 
-When the operator keeps correcting agents for the same mistake, change the repository so the next agent cannot make it.
+The operator keeps correcting agents in this repo for the same mistakes. Change the repo so the next agent can't make them.
 
-Assume every contributor sees only the files it opened, copies the nearest example, and takes the shortest path that compiles. Design the repo so a change that looks right locally is right globally.
+Assume every contributor is an agent that sees only the files it opened, copies the nearest example, and takes the shortest path that compiles. Design the repo so a change that looks right from one file is right for the whole repo.
 
-## 1. Find the mistake classes
+## Find the mistake classes
 
-Read recent commits, reverts, review comments, agent instruction files, and workaround comments. Group repeated failures into classes. A class counts once it has happened twice.
+First, read recent commits, reverts, review comments, agent instruction files, and comments that explain workarounds. Group the mistakes into classes. A class counts once it has happened twice.
 
-## 2. Fix each class at the highest level that works
+## Fix each class at the highest level that works
 
-1. **Eliminate it with architecture.** Give each piece of state one owner and each task one supported path. Hide internals behind module boundaries so bad imports fail. Delete legacy APIs an agent would copy.
-2. **Enforce it with types or static analysis.** Make illegal states unrepresentable. If bad code still compiles, add a lint rule (in `eslint.config.mjs` or `.kanon/`) whose error message names the exact replacement file, type, or function.
-3. **Test the behavior.** Fix or delete any test that still passes when user-visible behavior breaks, or fails when only internals change.
-4. **Write prose last, only for irreducible judgment calls.** Nothing fails automatically when prose is skipped.
+1. **Eliminate it with architecture.** Give each piece of state one owner and each task one supported way. Hide internals so the wrong import fails. Replace hand-synced lists with one source of truth. Delete old ways and dead code an agent would copy.
+2. **Enforce it with types so the bad state can't be written.** If bad code still compiles, add a lint or CI check whose error names the file, type, or function to use instead. If the pattern is already common, fail only when a change adds more.
+3. **Test the behavior.** Fix or delete any test that still passes when the behavior it checks breaks, or that fails when only the internals change.
+4. **Write docs or agent rules last, only for judgment calls.** Nothing fails when an agent skips them.
 
-## 3. Prove the check fails on a real break
+## Fix and prove
 
-Fix the highest-frequency classes one commit at a time. Prove each new check fails on a real past violation, then confirm the same command runs locally (`./check.sh`) and in CI. Any exception goes on the offending line with a reason, expiry date, and human approval.
+Then fix the most frequent classes now, one commit each. Prove each new check fails on a real past mistake. Run the same command locally and in CI. Exceptions go on the offending line with a reason, an expiry date, and a human's approval.
 
-## 4. Maintain the Rule-to-Enforcer table
+## Keep the rule table
 
-Update the **Rule to Enforcer** table in `AGENTS.md` pairing each rule with what enforces it. If a rule was already listed with no enforcer and recurred, promote it to a deterministic check in the same change. Delete a prose rule once its mistake can no longer happen.
+Last, keep a table in the agent instruction file that pairs each rule with what enforces it. When the operator corrects you, fix the mistake and add the rule. If the rule was already there and nothing enforces it, that's a repeat, so fix it at the highest level in the same change. Drop a rule once its mistake can't happen.
 
-Report each mistake class with its evidence, the pyramid layer chosen, and why a higher layer could not enforce it.
+**Reply:** each class with its evidence, the level you picked, and why a higher level didn't work.

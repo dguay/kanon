@@ -52,6 +52,7 @@ module.exports = {
     },
   ],
   options: {
+    exclude: { path: "^src/templates/" },
     doNotFollow: { path: "node_modules" },
     tsPreCompilationDeps: true,
     tsConfig: { fileName: "tsconfig.json" },
